@@ -5,6 +5,8 @@
 #import <cstring>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <map>
+#import <utility>
 #import <vector>
 
 #include <cmath>
@@ -656,6 +658,14 @@ static void EnsurePendingMultiviewWindowCount(PendingMultiview &pending, NSUInte
     BOOL _reconnectPending;
     NSUInteger _healthFailures;
     BOOL _publishScheduled;
+    // Fader and pan drags send a value per mouse event; only the latest per source is
+    // written, at most every 40 ms, so a drag never queues hundreds of SDK calls ahead
+    // of a CUT on the same queue.
+    std::map<std::pair<int64_t, int64_t>, double> _pendingFaderGains;
+    std::map<std::pair<int64_t, int64_t>, double> _pendingPans;
+    double _pendingMasterGain;
+    BOOL _hasPendingMasterGain;
+    BOOL _audioFlushScheduled;
     ATEMTransitionStyle _requestedStyle;
     CFAbsoluteTime _requestedStyleTime;
     BOOL _inputTablesDirty;
@@ -962,6 +972,9 @@ static ATEMLabelTargetState *LabelTargetForID(NSArray<ATEMLabelTargetState *> *t
 // Demo endpoints use the IDs a real ATEM reports (aux 8001+, multiview 9001+, colour
 // 2001/2002, media players 3010/3020, black 0) so anything built against demo mode
 // carries over to hardware unchanged.
+// The public API speaks pan as -1...1. The Fairlight SDK's SetPan/GetPan use -100...100
+// (L100...R100 in ATEM Software Control); this one constant converts at the boundary.
+static const double kFairlightPanScale = 100.0;
 const NSUInteger kATEMLongLabelLimit = 20;
 const NSUInteger kATEMShortLabelLimit = 4;
 static const int64_t kDemoAuxLabelBase = 8001;
@@ -2794,6 +2807,7 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
             record.api->IsActive(&active);
             record.api->GetFaderGain(&faderGain);
             record.api->GetPan(&pan);
+            pan /= kFairlightPanScale;
             record.api->GetMixOption(&mixOption);
             record.api->GetSupportedMixOptions(&supported);
             channel.active = active;
@@ -3623,31 +3637,74 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID faderGain:(double)gain
 {
     [self enqueueCommand:^{
-        if (self->_demo) {
-            for (DemoAudioChannel &channel : self->_demoAudioChannels)
-                if (channel.inputID == inputID && channel.sourceID == sourceID)
-                    channel.faderGain = gain;
-        } else {
-            for (FairlightSourceAPIRecord &record : self->_fairlightSources)
-                if (record.inputID == inputID && record.sourceID == sourceID && record.api)
-                    record.api->SetFaderGain(gain);
-        }
+        self->_pendingFaderGains[std::make_pair(inputID, sourceID)] = gain;
+        [self scheduleAudioFlushLocked];
     }];
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID pan:(double)pan
 {
     [self enqueueCommand:^{
-        if (self->_demo) {
-            for (DemoAudioChannel &channel : self->_demoAudioChannels)
-                if (channel.inputID == inputID && channel.sourceID == sourceID)
-                    channel.pan = pan;
-        } else {
-            for (FairlightSourceAPIRecord &record : self->_fairlightSources)
-                if (record.inputID == inputID && record.sourceID == sourceID && record.api)
-                    record.api->SetPan(pan);
-        }
+        self->_pendingPans[std::make_pair(inputID, sourceID)] = MAX(-1.0, MIN(1.0, pan));
+        [self scheduleAudioFlushLocked];
     }];
+}
+
+- (void)scheduleAudioFlushLocked
+{
+    if (_audioFlushScheduled)
+        return;
+    _audioFlushScheduled = YES;
+    uint64_t epoch = _sessionEpoch.load();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), _controlQueue, ^{
+        self->_audioFlushScheduled = NO;
+        if (self->_shutdown || epoch != self->_sessionEpoch.load()) {
+            self->_pendingFaderGains.clear();
+            self->_pendingPans.clear();
+            self->_hasPendingMasterGain = NO;
+            return;
+        }
+        [self flushAudioWritesLocked];
+    });
+}
+
+- (void)flushAudioWritesLocked
+{
+    for (const auto &entry : _pendingFaderGains) {
+        int64_t inputID = entry.first.first;
+        int64_t sourceID = entry.first.second;
+        if (_demo) {
+            for (DemoAudioChannel &channel : _demoAudioChannels)
+                if (channel.inputID == inputID && channel.sourceID == sourceID)
+                    channel.faderGain = entry.second;
+        } else {
+            for (FairlightSourceAPIRecord &record : _fairlightSources)
+                if (record.inputID == inputID && record.sourceID == sourceID && record.api)
+                    [self checkResultLocked:record.api->SetFaderGain(entry.second) operation:@"the fader level"];
+        }
+    }
+    for (const auto &entry : _pendingPans) {
+        int64_t inputID = entry.first.first;
+        int64_t sourceID = entry.first.second;
+        if (_demo) {
+            for (DemoAudioChannel &channel : _demoAudioChannels)
+                if (channel.inputID == inputID && channel.sourceID == sourceID)
+                    channel.pan = entry.second;
+        } else {
+            for (FairlightSourceAPIRecord &record : _fairlightSources)
+                if (record.inputID == inputID && record.sourceID == sourceID && record.api)
+                    [self checkResultLocked:record.api->SetPan(entry.second * kFairlightPanScale) operation:@"the pan"];
+        }
+    }
+    if (_hasPendingMasterGain) {
+        if (_demo)
+            _demoMasterAudioFader = _pendingMasterGain;
+        else if (_fairlightMixer)
+            [self checkResultLocked:_fairlightMixer->SetMasterOutFaderGain(_pendingMasterGain) operation:@"the master fader"];
+    }
+    _pendingFaderGains.clear();
+    _pendingPans.clear();
+    _hasPendingMasterGain = NO;
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID mixOption:(ATEMAudioMixOption)mixOption
@@ -3660,7 +3717,8 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
         } else {
             for (FairlightSourceAPIRecord &record : self->_fairlightSources)
                 if (record.inputID == inputID && record.sourceID == sourceID && record.api)
-                    record.api->SetMixOption((BMDSwitcherFairlightAudioMixOption)mixOption);
+                    [self checkResultLocked:record.api->SetMixOption((BMDSwitcherFairlightAudioMixOption)mixOption)
+                                  operation:@"the audio mix option"];
         }
         [self publishFeatureStatesLocked];
     }];
@@ -3669,10 +3727,9 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
 - (void)setAudioMasterFaderGain:(double)gain
 {
     [self enqueueCommand:^{
-        if (self->_demo)
-            self->_demoMasterAudioFader = gain;
-        else if (self->_fairlightMixer)
-            self->_fairlightMixer->SetMasterOutFaderGain(gain);
+        self->_pendingMasterGain = gain;
+        self->_hasPendingMasterGain = YES;
+        [self scheduleAudioFlushLocked];
     }];
 }
 
@@ -4335,7 +4392,7 @@ int ATEMRunSelfTest(void)
         ATEMColorGeneratorState *colorOne = controller.latestState.colorGenerators.firstObject;
         if (controller.latestState.colorGenerators.count != 2 ||
             !colorOne ||
-            colorOne.inputID != 10 ||
+            colorOne.inputID != 2001 ||
             std::fabs(colorOne.luma - startingLuma) > 0.001 ||
             std::fabs(colorOne.saturation) > 0.001) {
             [controller shutdown];
@@ -4375,9 +4432,38 @@ int ATEMRunSelfTest(void)
             [secondController shutdown];
             return 13;
         }
+
+        // Aux by SDK output ID (demo uses real IDs: Aux 2 is 8002), and an unknown aux
+        // must be reported rather than silently ignored.
+        __block NSUInteger failures = 0;
+        id failureObserver = [[NSNotificationCenter defaultCenter] addObserverForName:ATEMCommandDidFailNotification
+                                                                               object:controller
+                                                                                queue:nil
+                                                                           usingBlock:^(NSNotification *note) {
+            (void)note;
+            failures++;
+        }];
+        [controller setAuxWithOutputID:8002 source:3010];
+        [controller setAuxWithOutputID:8099 source:1];
+        deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+        while ((controller.latestState.auxOutputs[1].sourceID != 3010 || failures == 0) && deadline.timeIntervalSinceNow > 0)
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        [[NSNotificationCenter defaultCenter] removeObserver:failureObserver];
+        if (controller.latestState.auxOutputs[1].sourceID != 3010 || controller.latestState.auxOutputs[1].outputID != 8002 ||
+            failures != 1) {
+            [controller shutdown];
+            [secondController shutdown];
+            return 18;
+        }
         [controller shutdown];
         [secondController shutdown];
         printf("asynchronous demo controller: ok\n");
+        if (ATEMLabelValidationError(@"Main Stage Wide Shot", @"WIDE") != nil ||
+            ATEMLabelValidationError(@"Main Stage Wide Shot 2", @"WIDE") == nil ||
+            ATEMLabelValidationError(@"Camera", @"CAMS1") == nil ||
+            ATEMLabelValidationError(@"Caméra", @"CAM") == nil)
+            return 19;
+        printf("label limits (20/4, ASCII): ok\n");
         printf("input and output label model: ok\n");
         printf("independent dual sessions: ok\n");
         printf("multiview configuration model (all 16 layouts): ok\n");

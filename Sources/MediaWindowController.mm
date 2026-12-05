@@ -232,6 +232,8 @@ static NSArray<NSDictionary *> *MDBarPresets(void)
 @property(nonatomic, copy) NSArray<ATEMController *> *controllers;
 @property(nonatomic) NSUInteger activeSessionIndex;
 @property(nonatomic, strong) NSSegmentedControl *sessionSelector;
+@property(nonatomic) NSInteger programArmedIndex;
+@property(nonatomic) CFAbsoluteTime programArmedUntil;
 @property(nonatomic, strong) NSTextField *switcherLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
 @property(nonatomic, strong) NSView *statusDot;
@@ -1081,6 +1083,23 @@ static NSArray<NSDictionary *> *MDBarPresets(void)
     MDColorPanel *panel = [self panelAtIndex:(NSUInteger)sender.tag];
     if (!panel || panel.inputID < 0)
         return;
+    // A hard cut of a full-frame colour to air takes two presses within three seconds,
+    // so a misclick while adjusting luma can't put it on Program.
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.programArmedIndex != sender.tag || now > self.programArmedUntil) {
+        self.programArmedIndex = sender.tag;
+        self.programArmedUntil = now + 3.0;
+        NSString *originalTitle = sender.title;
+        sender.title = @"CONFIRM PGM";
+        __weak NSButton *weakButton = sender;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if ([weakButton.title isEqualToString:@"CONFIRM PGM"])
+                weakButton.title = originalTitle;
+        });
+        return;
+    }
+    self.programArmedUntil = 0;
+    sender.title = @"→ PROGRAM";
     [self.activeController setProgramInput:panel.inputID];
 }
 

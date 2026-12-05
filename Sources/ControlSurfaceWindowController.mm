@@ -163,6 +163,9 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
         self.translatesAutoresizingMaskIntoConstraints = NO;
         [self.heightAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
         self.accessibilityLabel = title;
+        // Switching buttons must never take keyboard focus: with Full Keyboard Access
+        // on, Tab then Space would otherwise fire CUT, AUTO or FTB.
+        self.refusesFirstResponder = YES;
     }
     return self;
 }
@@ -380,6 +383,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 @property(nonatomic, strong) ATEMControlButton *autoButton;
 @property(nonatomic, strong) ATEMControlButton *ftbButton;
 @property(nonatomic, strong) NSSlider *tBar;
+@property(nonatomic) BOOL tBarLatched;
 @property(nonatomic, strong) NSTextField *framesLabel;
 
 @property(nonatomic, strong) NSStackView *dskStack;
@@ -1230,6 +1234,7 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     self.tBar.continuous = YES;
     self.tBar.numberOfTickMarks = 11;
     self.tBar.allowsTickMarkValuesOnly = NO;
+    self.tBar.refusesFirstResponder = YES;
     [content addArrangedSubview:self.tBar];
     [self.tBar.heightAnchor constraintEqualToConstant:188].active = YES;
     [self.tBar.widthAnchor constraintEqualToConstant:40].active = YES;
@@ -1303,7 +1308,7 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     notice.layer.cornerRadius = 7;
     notice.layer.borderColor = [ThemeAmber() colorWithAlphaComponent:0.28].CGColor;
     notice.layer.borderWidth = 1;
-    NSTextField *text = [NSTextField wrappingLabelWithString:@"Tahoe safety mode: this build deliberately does not initialize IBMDSwitcherCameraControl. The supplied hang report blocks in camera-default transmission on the UI thread; core switching remains fully asynchronous here."];
+    NSTextField *text = [NSTextField wrappingLabelWithString:@"Tahoe safety mode: camera control never runs in this process. It starts only when you open Color and start its isolated engine, a separate helper that can be stopped without affecting switching."];
     text.translatesAutoresizingMaskIntoConstraints = NO;
     text.font = [NSFont systemFontOfSize:11 weight:NSFontWeightRegular];
     text.textColor = Blend(ThemeAmber(), 0.28, ThemeText());
@@ -1893,7 +1898,11 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     self.cutButton.active = NO;
     self.autoButton.active = state.isInTransition;
     self.ftbButton.active = state.isFadeToBlack || state.isFadeToBlackTransitioning;
-    self.tBar.doubleValue = state.transitionPosition;
+    // Don't move the bar under the operator's hand; release the latch on mouse-up.
+    if (([NSEvent pressedMouseButtons] & 1) == 0)
+        self.tBarLatched = NO;
+    if (!self.tBarLatched && !(self.tBar.highlighted && ([NSEvent pressedMouseButtons] & 1)))
+        self.tBar.doubleValue = state.transitionPosition;
     self.framesLabel.stringValue = state.isInTransition
         ? [NSString stringWithFormat:@"%u fr", state.transitionFramesRemaining]
         : @"READY";
@@ -2087,7 +2096,19 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
 - (void)cutPressed:(id)sender { (void)sender; [self.activeController performCut]; }
 - (void)autoPressed:(id)sender { (void)sender; [self.activeController performAutoTransition]; }
 - (void)ftbPressed:(id)sender { (void)sender; [self.activeController performFadeToBlack]; }
-- (void)tBarMoved:(NSSlider *)sender { [self.activeController setTransitionPosition:sender.doubleValue]; }
+- (void)tBarMoved:(NSSlider *)sender
+{
+    // One gesture, one transition: once the bar reaches the end the transition is done,
+    // and further movement before mouse-up must not start another one back.
+    BOOL mouseDown = ([NSEvent pressedMouseButtons] & 1) != 0;
+    if (!mouseDown)
+        self.tBarLatched = NO;
+    if (self.tBarLatched)
+        return;
+    if (sender.doubleValue >= 0.999 && mouseDown)
+        self.tBarLatched = YES;
+    [self.activeController setTransitionPosition:sender.doubleValue];
+}
 
 - (void)stylePressed:(ATEMControlButton *)sender
 {
@@ -2250,8 +2271,12 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     alert.informativeText = @"Every switcher output re-syncs. Program, preview, multiview and any downstream "
                              "recorder or streaming encoder will drop for several seconds, and inputs running a "
                              "different standard will go to black until they are re-locked. Do not do this on air.";
-    [alert addButtonWithTitle:@"Change Standard"];
-    [alert addButtonWithTitle:@"Cancel"];
+    // Cancel is the default (Return) button: a stray Return must not re-sync every output.
+    NSButton *change = [alert addButtonWithTitle:@"Change Standard"];
+    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
+    change.keyEquivalent = @"";
+    cancel.keyEquivalent = @"\r";
+    change.hasDestructiveAction = YES;
     if ([alert runModal] != NSAlertFirstButtonReturn)
         return;
 
