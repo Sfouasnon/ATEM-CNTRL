@@ -415,7 +415,8 @@ static NSButton *LBButton(NSString *title, id target, SEL action)
     self.switcherLabel.stringValue = [NSString stringWithFormat:@"ATEM %@ — %@", sessionName, product];
     self.statusLabel.stringValue = state.statusMessage.length ? state.statusMessage : @"Long and short labels are stored on the switcher.";
     self.statusDot.layer.backgroundColor = (state.isDemo ? LBViolet() : (state.isConnected ? LBGreen() : LBMuted())).CGColor;
-    self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Labels — Session %@", sessionName];
+    if (!ATEM_CNTRL_EMBEDDED)
+        self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Labels — Session %@", sessionName];
 
     NSString *signature = [self structureSignatureForTargets:state.labelTargets];
     if (![signature isEqualToString:self.structureSignature]) {

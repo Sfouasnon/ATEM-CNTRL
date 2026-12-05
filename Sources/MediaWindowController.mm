@@ -800,7 +800,8 @@ static NSArray<NSDictionary *> *MDBarPresets(void)
         : @"Colour generators are stored on the switcher and stay set after the app quits.";
     self.statusDot.layer.backgroundColor =
         (state.isDemo ? MDViolet() : (state.isConnected ? MDGreen() : MDMuted())).CGColor;
-    self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Media — Session %@", sessionName];
+    if (!ATEM_CNTRL_EMBEDDED)
+        self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Media — Session %@", sessionName];
 
     NSArray<ATEMColorGeneratorState *> *generators = state.colorGenerators;
     if (generators.count != self.builtPanelCount)

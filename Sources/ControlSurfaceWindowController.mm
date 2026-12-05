@@ -351,6 +351,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 @property(nonatomic, strong) ATEMState *state;
 
 @property(nonatomic, strong) NSSegmentedControl *sessionSelector;
+@property(nonatomic, copy, nullable) NSString *defaultsNamespace;
 @property(nonatomic, strong) NSSegmentedControl *mixEffectSelector;
 @property(nonatomic, strong) ATEMControlButton *applySetupButton;
 @property(nonatomic, strong) NSTextField *productLabel;
@@ -467,6 +468,12 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
 
 - (instancetype)initWithControllers:(NSArray<ATEMController *> *)controllers
 {
+    return [self initWithControllers:controllers defaultsNamespace:nil];
+}
+
+- (instancetype)initWithControllers:(NSArray<ATEMController *> *)controllers
+                  defaultsNamespace:(nullable NSString *)defaultsNamespace
+{
     NSParameterAssert(controllers.count == 2);
     NSRect frame = NSMakeRect(0, 0, 1320, 860);
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
@@ -490,6 +497,7 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     self = [super initWithWindow:window];
     if (self) {
         _controllers = [controllers copy];
+        _defaultsNamespace = [defaultsNamespace copy];
         _sessionStates = [NSMutableArray arrayWithCapacity:controllers.count];
         for (ATEMController *controller in controllers)
             [_sessionStates addObject:controller.latestState];
@@ -539,6 +547,8 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
 
 - (NSString *)addressDefaultsKeyForSession:(NSUInteger)index
 {
+    if (self.defaultsNamespace)
+        return [NSString stringWithFormat:@"nexus.atem.%@.%lu.address", self.defaultsNamespace, (unsigned long)index];
     return [NSString stringWithFormat:@"lastSwitcherAddress.%lu", (unsigned long)index];
 }
 
@@ -546,9 +556,17 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
 {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *address = [defaults stringForKey:[self addressDefaultsKeyForSession:index]];
-    if (address.length == 0 && index == 0)
+    if (address.length == 0 && index == 0 && !self.defaultsNamespace)
         address = [defaults stringForKey:@"lastSwitcherAddress"];
     return address ?: @"";
+}
+
+- (void)selectSessionIndex:(NSUInteger)index
+{
+    if (index >= self.controllers.count)
+        return;
+    self.sessionSelector.selectedSegment = (NSInteger)index;
+    [self sessionChanged:self.sessionSelector];
 }
 
 - (void)saveAddressForActiveSession
@@ -750,6 +768,7 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     NSView *header = [[ATEMHeaderView alloc] initWithFrame:NSZeroRect];
     header.wantsLayer = YES;
 
+#if !ATEM_CNTRL_EMBEDDED
     NSString *logoPath = [NSBundle.mainBundle pathForResource:@"ATEMCNTRL-Logo" ofType:@"png"];
     NSImageView *brandLogo = [[NSImageView alloc] initWithFrame:NSZeroRect];
     brandLogo.translatesAutoresizingMaskIntoConstraints = NO;
@@ -758,16 +777,21 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     brandLogo.imageFrameStyle = NSImageFrameNone;
     brandLogo.accessibilityLabel = @"ATEM CNTRL logo";
     [header addSubview:brandLogo];
+    NSString *appName = @"ATEM CNTRL";
+#else
+    NSString *appName = @"SWITCHER";
+#endif
 
-    NSTextField *appTitle = Label(@"ATEM CNTRL", 20, NSFontWeightSemibold, ThemeText());
+    NSTextField *appTitle = Label(appName, 20, NSFontWeightSemibold, ThemeText());
     appTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    NSMutableAttributedString *wordmark = [[NSMutableAttributedString alloc] initWithString:@"ATEM CNTRL"];
+    NSMutableAttributedString *wordmark = [[NSMutableAttributedString alloc] initWithString:appName];
     [wordmark addAttributes:@{
         NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold],
         NSKernAttributeName: @0.7,
         NSForegroundColorAttributeName: ThemeText(),
     } range:NSMakeRange(0, wordmark.length)];
-    [wordmark addAttribute:NSForegroundColorAttributeName value:ThemeCyan() range:NSMakeRange(5, 5)];
+    if (!ATEM_CNTRL_EMBEDDED)
+        [wordmark addAttribute:NSForegroundColorAttributeName value:ThemeCyan() range:NSMakeRange(5, 5)];
     appTitle.attributedStringValue = wordmark;
     [header addSubview:appTitle];
     NSTextField *subtitle = Label(@"LIVE SWITCHER CONSOLE", 9, NSFontWeightMedium, ThemeMuted());
@@ -886,11 +910,15 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     [header addSubview:mediaButton];
 
     [NSLayoutConstraint activateConstraints:@[
+#if !ATEM_CNTRL_EMBEDDED
         [brandLogo.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:18],
         [brandLogo.topAnchor constraintEqualToAnchor:header.topAnchor constant:10],
         [brandLogo.widthAnchor constraintEqualToConstant:46],
         [brandLogo.heightAnchor constraintEqualToConstant:46],
         [appTitle.leadingAnchor constraintEqualToAnchor:brandLogo.trailingAnchor constant:8],
+#else
+        [appTitle.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:22],
+#endif
         [appTitle.topAnchor constraintEqualToAnchor:header.topAnchor constant:11],
         [subtitle.leadingAnchor constraintEqualToAnchor:appTitle.leadingAnchor],
         [subtitle.topAnchor constraintEqualToAnchor:appTitle.bottomAnchor constant:0],
@@ -1849,7 +1877,8 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
         : (state.isConnecting ? @"Connecting…" : (state.isReconnecting ? @"Reconnecting…" : @"Not connected"));
     self.productLabel.stringValue = [NSString stringWithFormat:@"ATEM %@ — %@", sessionName, product];
     self.statusLabel.stringValue = [NSString stringWithFormat:@"SESSION %@  •  %@", sessionName, state.statusMessage];
-    self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Session %@ — %@", sessionName, product];
+    if (!ATEM_CNTRL_EMBEDDED)
+        self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Session %@ — %@", sessionName, product];
     self.statusDot.layer.backgroundColor = (state.isDemo ? ThemeViolet() :
                                             (state.isConnected ? ThemePreview() :
                                              ((state.isConnecting || state.isReconnecting) ? ThemeAmber() : ThemeMuted()))).CGColor;
@@ -2050,7 +2079,9 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
         if ([argument isEqualToString:@"--demo"] || [argument hasPrefix:@"--render"] || [argument isEqualToString:@"--self-test"])
             return;
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    for (NSUInteger index = 0; index < self.controllers.count; ++index) {
+    // Embedded, each Nexus tab owns one switcher on session 0; session 1 stays idle.
+    NSUInteger sessions = ATEM_CNTRL_EMBEDDED ? 1 : self.controllers.count;
+    for (NSUInteger index = 0; index < sessions; ++index) {
         NSString *address = [self savedAddressForSession:index];
         if (address.length == 0)
             continue;

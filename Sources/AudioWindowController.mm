@@ -967,8 +967,9 @@ static double FaderDBFromPosition(double position)
         [NSString stringWithFormat:@"Clear held audio peaks on %@.", targetIdentity];
     self.resetPeaksButton.accessibilityHelp = self.resetPeaksButton.toolTip;
     self.sessionSelector.accessibilityValue = targetIdentity;
-    self.window.title = [NSString stringWithFormat:@"Fairlight Audio — %@ — %@",
-                         [self activeSessionName], [self activeTargetEndpoint]];
+    if (!ATEM_CNTRL_EMBEDDED)
+        self.window.title = [NSString stringWithFormat:@"Fairlight Audio — %@ — %@",
+                             [self activeSessionName], [self activeTargetEndpoint]];
 
     for (ATEMAudioChannelState *channel in state.channels) {
         ATEMAudioChannelControls *controls =

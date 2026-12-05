@@ -1,5 +1,13 @@
 #import <Foundation/Foundation.h>
 
+/// Nexus compiles these sources with -DATEM_CNTRL_EMBEDDED=1. Embedded, the panels leave the
+/// host window's title alone, the console shows "SWITCHER" without the ATEM CNTRL logo, and
+/// only session 0 auto-connects (each Nexus tab owns one switcher). The files stay
+/// byte-identical between the two repos.
+#ifndef ATEM_CNTRL_EMBEDDED
+#define ATEM_CNTRL_EMBEDDED 0
+#endif
+
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, ATEMTransitionStyle) {
