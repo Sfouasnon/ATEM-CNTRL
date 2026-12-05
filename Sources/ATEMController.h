@@ -222,6 +222,8 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 @interface ATEMState : NSObject
 @property(nonatomic, readonly, getter=isConnected) BOOL connected;
 @property(nonatomic, readonly, getter=isConnecting) BOOL connecting;
+/// The link dropped (or a connect failed) and the controller will retry the same address.
+@property(nonatomic, readonly, getter=isReconnecting) BOOL reconnecting;
 @property(nonatomic, readonly, getter=isDemo) BOOL demo;
 @property(nonatomic, copy, readonly) NSString *productName;
 @property(nonatomic, copy, readonly) NSString *statusMessage;

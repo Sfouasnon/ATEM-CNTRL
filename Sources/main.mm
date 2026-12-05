@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#include <signal.h>
 #import "ATEMController.h"
 #import "AudioWindowController.h"
 #import "ColorWindowController.h"
@@ -304,6 +305,8 @@
 
 int main(int argc, const char *argv[])
 {
+    // Pipe writes to the camera helper must never kill the app if it has died.
+    signal(SIGPIPE, SIG_IGN);
     (void)argc;
     (void)argv;
     @autoreleasepool {

@@ -480,6 +480,10 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
         }];
         [self updateSessionSelector];
         [self applyState:self.sessionStates.firstObject];
+        // After the caller has wired handlers (and Nexus its defaults namespace).
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf autoConnectSavedSessions];
+        });
     }
     return self;
 }
@@ -527,7 +531,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
     [self.sessionStates enumerateObjectsUsingBlock:^(ATEMState *state, NSUInteger index, BOOL *stop) {
         (void)stop;
         NSString *letter = index == 0 ? @"A" : @"B";
-        NSString *indicator = state.isConnected ? @"●" : (state.isConnecting ? @"…" : @"○");
+        NSString *indicator = state.isConnected ? @"●" : ((state.isConnecting || state.isReconnecting) ? @"…" : @"○");
         [self.sessionSelector setLabel:[NSString stringWithFormat:@"%@  %@", letter, indicator] forSegment:index];
     }];
     self.sessionSelector.selectedSegment = self.activeSessionIndex;
@@ -1767,19 +1771,22 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
     self.state = state;
 
     NSString *sessionName = self.activeSessionIndex == 0 ? @"A" : @"B";
-    NSString *product = state.productName.length ? state.productName : (state.isConnecting ? @"Connecting…" : @"Not connected");
+    NSString *product = state.productName.length ? state.productName
+        : (state.isConnecting ? @"Connecting…" : (state.isReconnecting ? @"Reconnecting…" : @"Not connected"));
     self.productLabel.stringValue = [NSString stringWithFormat:@"ATEM %@ — %@", sessionName, product];
     self.statusLabel.stringValue = [NSString stringWithFormat:@"SESSION %@  •  %@", sessionName, state.statusMessage];
     self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — Session %@ — %@", sessionName, product];
     self.statusDot.layer.backgroundColor = (state.isDemo ? ThemeViolet() :
                                             (state.isConnected ? ThemePreview() :
-                                             (state.isConnecting ? ThemeAmber() : ThemeMuted()))).CGColor;
-    self.connectButton.title = state.isConnected ? @"DISCONNECT" : (state.isConnecting ? @"CONNECTING" : @"CONNECT");
+                                             ((state.isConnecting || state.isReconnecting) ? ThemeAmber() : ThemeMuted()))).CGColor;
+    // While a reconnect is pending the button cancels it.
+    self.connectButton.title = state.isConnected ? @"DISCONNECT"
+        : (state.isConnecting ? @"CONNECTING" : (state.isReconnecting ? @"STOP RETRY" : @"CONNECT"));
     self.connectButton.accessibilityLabel = self.connectButton.title;
     self.connectButton.enabled = !state.isConnecting;
     self.connectButton.active = state.isConnected;
     self.demoButton.active = state.isDemo;
-    self.addressField.enabled = !state.isConnected && !state.isConnecting;
+    self.addressField.enabled = !state.isConnected && !state.isConnecting && !state.isReconnecting;
 
     NSArray<ATEMInputState *> *busInputs = [self inputs:state.inputs matchingAvailability:state.mixEffectInputAvailabilityMask];
     NSString *signature = [self signatureForInputs:busInputs];
@@ -1952,15 +1959,45 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 {
     (void)sender;
     [self saveAddressForActiveSession];
-    if (self.state.isConnected)
-        [self.activeController disconnect];
-    else
+    BOOL wantsConnection = !(self.state.isConnected || self.state.isReconnecting);
+    // Remember the operator's intent so the next launch reconnects (or doesn't).
+    [NSUserDefaults.standardUserDefaults setBool:wantsConnection
+                                          forKey:[self autoConnectDefaultsKeyForSession:self.activeSessionIndex]];
+    if (wantsConnection)
         [self.activeController connectToAddress:self.addressField.stringValue];
+    else
+        [self.activeController disconnect];
+}
+
+- (NSString *)autoConnectDefaultsKeyForSession:(NSUInteger)index
+{
+    return [[self addressDefaultsKeyForSession:index] stringByAppendingString:@".autoConnect"];
+}
+
+/// Reconnects every session whose last state was "connected" by the operator. A saved
+/// address with no recorded intent also auto-connects. Skipped for demo and render runs.
+- (void)autoConnectSavedSessions
+{
+    for (NSString *argument in NSProcessInfo.processInfo.arguments)
+        if ([argument isEqualToString:@"--demo"] || [argument hasPrefix:@"--render"] || [argument isEqualToString:@"--self-test"])
+            return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    for (NSUInteger index = 0; index < self.controllers.count; ++index) {
+        NSString *address = [self savedAddressForSession:index];
+        if (address.length == 0)
+            continue;
+        NSString *key = [self autoConnectDefaultsKeyForSession:index];
+        BOOL wanted = [defaults objectForKey:key] ? [defaults boolForKey:key] : YES;
+        if (wanted)
+            [self.controllers[index] connectToAddress:address];
+    }
 }
 
 - (void)demoPressed:(id)sender
 {
     (void)sender;
+    [NSUserDefaults.standardUserDefaults setBool:NO
+                                          forKey:[self autoConnectDefaultsKeyForSession:self.activeSessionIndex]];
     [self.activeController enterDemoMode];
 }
 

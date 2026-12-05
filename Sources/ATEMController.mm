@@ -12,6 +12,7 @@
 #include "BMDSwitcherAPI.h"
 #include "ATEMColorMath.h"
 
+static char kATEMControlQueueKey;
 static NSString *const kATEMRuntimePath = @"/Library/Application Support/Blackmagic Design/Switchers/BMDSwitcherAPI.bundle";
 
 NSNotificationName const ATEMAudioStateDidChangeNotification = @"ATEMAudioStateDidChangeNotification";
@@ -271,6 +272,7 @@ NSNotificationName const ATEMStateDidChangeNotification = @"ATEMStateDidChangeNo
 @interface ATEMState ()
 @property(nonatomic, readwrite, getter=isConnected) BOOL connected;
 @property(nonatomic, readwrite, getter=isConnecting) BOOL connecting;
+@property(nonatomic, readwrite, getter=isReconnecting) BOOL reconnecting;
 @property(nonatomic, readwrite, getter=isDemo) BOOL demo;
 @property(nonatomic, copy, readwrite) NSString *productName;
 @property(nonatomic, copy, readwrite) NSString *statusMessage;
@@ -583,7 +585,20 @@ static void EnsurePendingMultiviewWindowCount(PendingMultiview &pending, NSUInte
     dispatch_queue_t _controlQueue;
     dispatch_source_t _pollTimer;
     dispatch_source_t _featureTimer;
-    BOOL _shutdown;
+    std::atomic<bool> _shutdown;
+    // Bumped whenever a connection starts or ends. A command captures it when it is
+    // issued and is dropped if it no longer matches when the queue reaches it, so a
+    // press made during a blocking ConnectTo never replays against the new session.
+    std::atomic<uint64_t> _sessionEpoch;
+    std::atomic<bool> _connectingFlag;
+    // The address the operator wants connected. Survives a device-initiated drop so
+    // the controller can reconnect; cleared only by Disconnect, Demo or shutdown.
+    NSString *_desiredAddress;
+    NSString *_claimedAddress;
+    NSUInteger _reconnectAttempt;
+    uint64_t _reconnectToken;
+    BOOL _reconnectPending;
+    NSUInteger _healthFailures;
 
     IBMDSwitcherDiscovery *_discovery;
     IBMDSwitcher *_switcher;
@@ -1158,6 +1173,10 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
         return nil;
 
     _controlQueue = dispatch_queue_create("com.local.atem-cntrl.control", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(_controlQueue, &kATEMControlQueueKey, (__bridge void *)self, NULL);
+    _shutdown = false;
+    _sessionEpoch = 1;
+    _connectingFlag = false;
     _switcherMonitor = new SwitcherMonitor(self);
     _mixEffectBlockMonitor = new MixEffectBlockMonitor(self);
     _fairlightMixerMonitor = new FairlightMixerMonitor(self);
@@ -1205,7 +1224,11 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                               75 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(_pollTimer, ^{
         ATEMController *strongSelf = weakSelf;
-        if (strongSelf && (strongSelf->_switcher || strongSelf->_demo))
+        if (!strongSelf)
+            return;
+        if (strongSelf->_switcher && ![strongSelf checkConnectionHealthLocked])
+            return;
+        if (strongSelf->_switcher || strongSelf->_demo)
             [strongSelf publishStateLocked];
     });
     dispatch_resume(_pollTimer);
@@ -1269,46 +1292,177 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
         return;
     }
 
+    // Marked before the block is queued so commands issued from now on are dropped.
+    _connectingFlag = true;
+    _sessionEpoch++;
     dispatch_async(_controlQueue, ^{
-        if (self->_shutdown)
+        if (self->_shutdown) {
+            self->_connectingFlag = false;
             return;
-
+        }
         [self disconnectLockedWithMessage:@""];
-        self->_connecting = YES;
-        self->_demo = NO;
-        self->_targetAddressLocked = [trimmed copy];
-        self->_statusMessage = [NSString stringWithFormat:@"Connecting to %@…", trimmed];
-        [self publishStateLocked];
-
-        if (!self->_discovery)
-            self->_discovery = CreateBMDSwitcherDiscoveryInstance();
-        if (!self->_discovery) {
-            self->_connecting = NO;
-            self->_statusMessage = @"BMDSwitcherAPI could not be loaded. Reinstall ATEM Software Control.";
-            [self publishStateLocked];
-            return;
-        }
-
-        IBMDSwitcher *newSwitcher = nullptr;
-        BMDSwitcherConnectToFailure failure = bmdSwitcherConnectToFailureNoResponse;
-        HRESULT result = self->_discovery->ConnectTo((__bridge CFStringRef)trimmed, &newSwitcher, &failure);
-        self->_connecting = NO;
-        if (FAILED(result) || !newSwitcher) {
-            self->_statusMessage = ConnectionFailureMessage(failure);
-            [self publishStateLocked];
-            return;
-        }
-
-        self->_switcher = newSwitcher;
-        self->_switcher->AddCallback(self->_switcherMonitor);
-        if (![self configureConnectedSwitcherLocked]) {
-            [self disconnectLockedWithMessage:@"Connected, but no mix/effects block was available."];
-            [self publishStateLocked];
-            return;
-        }
-        self->_statusMessage = @"Connected. Camera-control initialization is intentionally isolated from this core surface.";
-        [self publishStateLocked];
+        self->_desiredAddress = [trimmed copy];
+        self->_reconnectAttempt = 0;
+        self->_reconnectToken++;
+        self->_reconnectPending = NO;
+        [self attemptConnectLockedToAddress:trimmed];
     });
+}
+
+/// One blocking ConnectTo attempt to the desired address. On failure, and while the
+/// operator still wants this address, schedules the next attempt with backoff.
+- (void)attemptConnectLockedToAddress:(NSString *)address
+{
+    _reconnectPending = NO;
+    if (![self claimAddressLocked:address]) {
+        _desiredAddress = nil;
+        _connectingFlag = false;
+        _statusMessage = [NSString stringWithFormat:
+            @"%@ is already in use by another session in this app. Disconnect it there first.", address];
+        [self publishStateLocked];
+        return;
+    }
+
+    _connectingFlag = true;
+    _sessionEpoch++;
+    _connecting = YES;
+    _demo = NO;
+    _targetAddressLocked = [address copy];
+    _statusMessage = _reconnectAttempt == 0
+        ? [NSString stringWithFormat:@"Connecting to %@…", address]
+        : [NSString stringWithFormat:@"Reconnecting to %@ (attempt %lu)…", address, (unsigned long)_reconnectAttempt + 1];
+    [self publishStateLocked];
+
+    if (!_discovery)
+        _discovery = CreateBMDSwitcherDiscoveryInstance();
+    if (!_discovery) {
+        _connecting = NO;
+        _connectingFlag = false;
+        _statusMessage = @"BMDSwitcherAPI could not be loaded. Reinstall ATEM Software Control.";
+        [self publishStateLocked];
+        return;
+    }
+
+    IBMDSwitcher *newSwitcher = nullptr;
+    BMDSwitcherConnectToFailure failure = bmdSwitcherConnectToFailureNoResponse;
+    HRESULT result = _discovery->ConnectTo((__bridge CFStringRef)address, &newSwitcher, &failure);
+    _connecting = NO;
+    if (FAILED(result) || !newSwitcher) {
+        _connectingFlag = false;
+        _targetAddressLocked = @"";
+        [self scheduleReconnectLockedAfterFailure:ConnectionFailureMessage(failure)];
+        return;
+    }
+
+    _switcher = newSwitcher;
+    _switcher->AddCallback(_switcherMonitor);
+    _healthFailures = 0;
+    if (![self configureConnectedSwitcherLocked]) {
+        [self disconnectLockedWithMessage:@""];
+        _connectingFlag = false;
+        [self scheduleReconnectLockedAfterFailure:@"Connected, but no mix/effects block was available."];
+        return;
+    }
+    // Commands issued while connecting were stamped with the connecting epoch; this
+    // bump retires them before the queue reaches them.
+    _sessionEpoch++;
+    _connectingFlag = false;
+    _reconnectAttempt = 0;
+    _statusMessage = [NSString stringWithFormat:@"Connected to %@.", address];
+    [self publishStateLocked];
+}
+
+- (void)scheduleReconnectLockedAfterFailure:(NSString *)reason
+{
+    if (_shutdown || _desiredAddress.length == 0) {
+        _statusMessage = reason;
+        [self publishStateLocked];
+        return;
+    }
+    NSUInteger exponent = MIN(_reconnectAttempt, (NSUInteger)3);
+    int64_t delaySeconds = (int64_t)1 << exponent; // 1, 2, 4, then every 8 s
+    _reconnectAttempt++;
+    uint64_t token = ++_reconnectToken;
+    _reconnectPending = YES;
+    NSString *address = [_desiredAddress copy];
+    _statusMessage = [NSString stringWithFormat:@"%@ Retrying %@ in %lld s.", reason, address, delaySeconds];
+    [self publishStateLocked];
+
+    __weak ATEMController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delaySeconds * (int64_t)NSEC_PER_SEC), _controlQueue, ^{
+        ATEMController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_shutdown || token != strongSelf->_reconnectToken)
+            return;
+        if (strongSelf->_switcher || strongSelf->_demo || ![strongSelf->_desiredAddress isEqualToString:address])
+            return;
+        [strongSelf attemptConnectLockedToAddress:address];
+    });
+}
+
+/// The SDK normally raises a Disconnected event when the link drops. As a fallback,
+/// a getter that keeps failing for three seconds is treated the same way.
+- (BOOL)checkConnectionHealthLocked
+{
+    BMDSwitcherVideoMode mode;
+    if (SUCCEEDED(_switcher->GetVideoMode(&mode))) {
+        _healthFailures = 0;
+        return YES;
+    }
+    if (++_healthFailures < 12)
+        return YES;
+    [self handleLostConnectionLockedWithReason:@"The switcher stopped answering."];
+    return NO;
+}
+
+- (void)handleLostConnectionLockedWithReason:(NSString *)reason
+{
+    NSString *address = [_desiredAddress copy];
+    [self disconnectLockedWithMessage:@""];
+    if (address.length) {
+        _reconnectAttempt = 0;
+        [self scheduleReconnectLockedAfterFailure:reason];
+    } else {
+        _statusMessage = reason;
+        [self publishStateLocked];
+    }
+}
+
+/// Only one controller in this process may target a given switcher, so two tabs or
+/// sessions cannot quietly open two client connections (and two sets of writes) to it.
+static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
+{
+    static NSMapTable<NSString *, ATEMController *> *claims;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ claims = [NSMapTable strongToWeakObjectsMapTable]; });
+    return claims;
+}
+
+- (BOOL)claimAddressLocked:(NSString *)address
+{
+    NSString *key = address.lowercaseString;
+    @synchronized (ATEMController.class) {
+        NSMapTable<NSString *, ATEMController *> *claims = ATEMAddressClaims();
+        ATEMController *owner = [claims objectForKey:key];
+        if (owner && owner != self)
+            return NO;
+        if (_claimedAddress && ![_claimedAddress isEqualToString:key] && [claims objectForKey:_claimedAddress] == self)
+            [claims removeObjectForKey:_claimedAddress];
+        [claims setObject:self forKey:key];
+        _claimedAddress = key;
+    }
+    return YES;
+}
+
+- (void)releaseAddressClaimLocked
+{
+    if (!_claimedAddress)
+        return;
+    @synchronized (ATEMController.class) {
+        NSMapTable<NSString *, ATEMController *> *claims = ATEMAddressClaims();
+        if ([claims objectForKey:_claimedAddress] == self)
+            [claims removeObjectForKey:_claimedAddress];
+    }
+    _claimedAddress = nil;
 }
 
 /// Asks the connected switcher which video standards it accepts. Runs once per
@@ -1565,14 +1719,46 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
 
 - (void)disconnect
 {
+    _sessionEpoch++;
     dispatch_async(_controlQueue, ^{
+        [self forgetDesiredAddressLocked];
         [self disconnectLockedWithMessage:@"Disconnected."];
         [self publishStateLocked];
     });
 }
 
+/// The operator no longer wants this switcher: stop reconnecting and free the address.
+- (void)forgetDesiredAddressLocked
+{
+    _desiredAddress = nil;
+    _reconnectToken++;
+    _reconnectPending = NO;
+    _reconnectAttempt = 0;
+    [self releaseAddressClaimLocked];
+}
+
+/// Runs a command on the session queue only if no connection started or ended since
+/// it was issued. A blocking ConnectTo holds the queue for seconds; without this, a
+/// CUT pressed during that time would fire on air the moment the link came back.
+- (void)enqueueCommand:(dispatch_block_t)command
+{
+    uint64_t epoch = _sessionEpoch.load();
+    bool issuedWhileConnecting = _connectingFlag.load();
+    dispatch_async(_controlQueue, ^{
+        if (self->_shutdown)
+            return;
+        if (issuedWhileConnecting || epoch != self->_sessionEpoch.load()) {
+            self->_statusMessage = @"A command sent while the switcher was connecting was ignored.";
+            [self publishStateLocked];
+            return;
+        }
+        command();
+    });
+}
+
 - (void)disconnectLockedWithMessage:(NSString *)message
 {
+    _sessionEpoch++;
     _connecting = NO;
     _demo = NO;
     _targetAddressLocked = @"";
@@ -1734,15 +1920,21 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
 
 - (void)switcherDisconnectedByDevice
 {
+    // Captured on the SDK thread: an event from a connection that has since been
+    // replaced must not tear down the new one.
+    uint64_t epoch = _sessionEpoch.load();
     dispatch_async(_controlQueue, ^{
-        [self disconnectLockedWithMessage:@"The switcher disconnected."];
-        [self publishStateLocked];
+        if (self->_shutdown || epoch != self->_sessionEpoch.load() || !self->_switcher)
+            return;
+        [self handleLostConnectionLockedWithReason:@"The switcher disconnected."];
     });
 }
 
 - (void)enterDemoMode
 {
+    _sessionEpoch++;
     dispatch_async(_controlQueue, ^{
+        [self forgetDesiredAddressLocked];
         [self disconnectLockedWithMessage:@""];
         self->_demo = YES;
         self->_targetAddressLocked = @"demo";
@@ -1874,6 +2066,7 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
     ATEMState *state = [[ATEMState alloc] init];
     state.connected = (_switcher != nullptr) || _demo;
     state.connecting = _connecting;
+    state.reconnecting = _reconnectPending;
     state.demo = _demo;
     state.productName = _productName ?: @"";
     state.statusMessage = _statusMessage ?: @"";
@@ -2246,7 +2439,9 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
     state.multiviews = multiviews;
     state.colorGenerators = colorGenerators;
 
-    NSString *targetAddress = [_targetAddressLocked copy] ?: @"";
+    // While a reconnect is pending the target is the address being retried, so
+    // anything that maps devices by address keeps its mapping through a drop.
+    NSString *targetAddress = [(_targetAddressLocked.length ? _targetAddressLocked : _desiredAddress) copy] ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_shutdown)
             return;
@@ -2542,7 +2737,7 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
         }
     }
 
-    NSString *address = [_targetAddressLocked copy] ?: @"";
+    NSString *address = [(_targetAddressLocked.length ? _targetAddressLocked : _desiredAddress) copy] ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_shutdown)
             return;
@@ -2558,34 +2753,34 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
 
 - (void)setProgramInput:(int64_t)inputID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) self->_demoProgram = inputID;
         else if (self->_mixEffectBlock) self->_mixEffectBlock->SetProgramInput(inputID);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setPreviewInput:(int64_t)inputID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) self->_demoPreview = inputID;
         else if (self->_mixEffectBlock) self->_mixEffectBlock->SetPreviewInput(inputID);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)performCut
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) std::swap(self->_demoProgram, self->_demoPreview);
         else if (self->_mixEffectBlock) self->_mixEffectBlock->PerformCut();
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)performAutoTransition
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             self->_demoInTransition = YES;
             self->_demoTransitionPosition = 0.5;
@@ -2601,22 +2796,22 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             self->_mixEffectBlock->PerformAutoTransition();
             [self publishStateLocked];
         }
-    });
+    }];
 }
 
 - (void)performFadeToBlack
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) self->_demoFTB = !self->_demoFTB;
         else if (self->_mixEffectBlock) self->_mixEffectBlock->PerformFadeToBlack();
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setTransitionPosition:(double)position
 {
     double clamped = MAX(0.0, MIN(1.0, position));
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             self->_demoTransitionPosition = clamped;
             self->_demoInTransition = clamped > 0.001 && clamped < 0.999;
@@ -2629,33 +2824,33 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             self->_mixEffectBlock->SetTransitionPosition(clamped);
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setNextTransitionStyle:(ATEMTransitionStyle)style
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) self->_demoStyle = style;
         else if (self->_transitionParameters) self->_transitionParameters->SetNextTransitionStyle(SDKTransitionStyle(style));
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setNextTransitionSelection:(ATEMTransitionSelection)selection
 {
     if (selection == 0)
         selection = ATEMTransitionSelectionBackground;
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) self->_demoSelection = selection;
         else if (self->_transitionParameters) self->_transitionParameters->SetNextTransitionSelection(SDKTransitionSelection(selection));
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setTransitionRate:(uint32_t)frames
 {
     uint32_t safeFrames = MAX(1U, MIN(250U, frames));
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             self->_demoRate = safeFrames;
         } else if (self->_transitionParameters) {
@@ -2681,12 +2876,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setVideoMode:(uint32_t)videoMode
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             self->_demoVideoMode = videoMode;
         } else if (self->_switcher) {
@@ -2697,52 +2892,52 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                 self->_statusMessage = @"That video standard is not supported by this switcher.";
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setUpstreamKey:(NSUInteger)index onAir:(BOOL)onAir
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoKeys.size()) self->_demoKeys[index] = onAir;
         else if (index < self->_upstreamKeyAPIs.size()) self->_upstreamKeyAPIs[index]->SetOnAir(onAir);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setDownstreamKey:(NSUInteger)index onAir:(BOOL)onAir
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKOnAir.size()) self->_demoDSKOnAir[index] = onAir;
         else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->SetOnAir(onAir);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setDownstreamKey:(NSUInteger)index tied:(BOOL)tied
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKTied.size()) self->_demoDSKTied[index] = tied;
         else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->SetTie(tied);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)performDownstreamKeyAuto:(NSUInteger)index
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKOnAir.size()) self->_demoDSKOnAir[index] = !self->_demoDSKOnAir[index];
         else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->PerformAutoTransition();
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setAuxOutput:(NSUInteger)index source:(int64_t)sourceID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoAuxSources.size()) self->_demoAuxSources[index] = sourceID;
         else if (index < self->_auxAPIs.size()) self->_auxAPIs[index].api->SetInputSource(sourceID);
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setColorGenerator:(NSUInteger)index
@@ -2753,7 +2948,7 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
     double wrappedHue = ATEMWrapDegrees(hue);
     double clampedSaturation = ATEMClamp01(saturation);
     double clampedLuma = ATEMClamp01(luma);
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             if (index < self->_demoColorGenerators.size()) {
                 self->_demoColorGenerators[index].hue = wrappedHue;
@@ -2775,14 +2970,14 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                 MarkPendingValue(pending.luma, clampedLuma);
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setLabelForInput:(int64_t)inputID longName:(NSString *)longName shortName:(NSString *)shortName
 {
     NSString *requestedLongName = [longName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *requestedShortName = [shortName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (requestedLongName.length == 0 || requestedShortName.length == 0) {
             self->_statusMessage = @"Long and short labels cannot be empty.";
             [self publishStateLocked];
@@ -2871,12 +3066,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             : @"The switcher rejected one or both labels; current values were reloaded.";
         [self publishStateLocked];
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index layout:(ATEMMultiviewLayout)layout
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size())
             self->_demoMultiviews[index].layout = layout;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2888,12 +3083,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index programPreviewSwapped:(BOOL)swapped
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size())
             self->_demoMultiviews[index].programPreviewSwapped = swapped;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2905,13 +3100,13 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index vuMeterOpacity:(double)opacity
 {
     double clamped = MAX(0.0, MIN(1.0, opacity));
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size())
             self->_demoMultiviews[index].vuMeterOpacity = clamped;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2923,12 +3118,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window source:(int64_t)sourceID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].sources.size())
             self->_demoMultiviews[index].sources[window] = sourceID;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2947,12 +3142,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window vuMeterEnabled:(BOOL)enabled
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].vuMeters.size())
             self->_demoMultiviews[index].vuMeters[window] = enabled;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2965,12 +3160,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window safeAreaEnabled:(BOOL)enabled
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].safeAreas.size())
             self->_demoMultiviews[index].safeAreas[window] = enabled;
         else if (index < self->_multiviewAPIs.size()) {
@@ -2983,12 +3178,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window labelVisible:(BOOL)visible
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].labels.size())
             self->_demoMultiviews[index].labels[window] = visible;
         else if (index < self->_multiviewAPIs.size()) {
@@ -3001,12 +3196,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window borderVisible:(BOOL)visible
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].borders.size())
             self->_demoMultiviews[index].borders[window] = visible;
         else if (index < self->_multiviewAPIs.size()) {
@@ -3019,12 +3214,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index allLabelsVisible:(BOOL)visible
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size()) {
             for (NSUInteger window = 0; window < self->_demoMultiviews[index].labels.size(); ++window)
                 self->_demoMultiviews[index].labels[window] = visible;
@@ -3048,12 +3243,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setMultiview:(NSUInteger)index allBordersVisible:(BOOL)visible
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo && index < self->_demoMultiviews.size()) {
             for (NSUInteger window = 0; window < self->_demoMultiviews[index].borders.size(); ++window)
                 self->_demoMultiviews[index].borders[window] = visible;
@@ -3077,12 +3272,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishStateLocked];
-    });
+    }];
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID faderGain:(double)gain
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoAudioChannel &channel : self->_demoAudioChannels)
                 if (channel.inputID == inputID && channel.sourceID == sourceID)
@@ -3092,12 +3287,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                 if (record.inputID == inputID && record.sourceID == sourceID && record.api)
                     record.api->SetFaderGain(gain);
         }
-    });
+    }];
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID pan:(double)pan
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoAudioChannel &channel : self->_demoAudioChannels)
                 if (channel.inputID == inputID && channel.sourceID == sourceID)
@@ -3107,12 +3302,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                 if (record.inputID == inputID && record.sourceID == sourceID && record.api)
                     record.api->SetPan(pan);
         }
-    });
+    }];
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID mixOption:(ATEMAudioMixOption)mixOption
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoAudioChannel &channel : self->_demoAudioChannels)
                 if (channel.inputID == inputID && channel.sourceID == sourceID)
@@ -3123,35 +3318,35 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
                     record.api->SetMixOption((BMDSwitcherFairlightAudioMixOption)mixOption);
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setAudioMasterFaderGain:(double)gain
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo)
             self->_demoMasterAudioFader = gain;
         else if (self->_fairlightMixer)
             self->_fairlightMixer->SetMasterOutFaderGain(gain);
-    });
+    }];
 }
 
 - (void)resetAudioPeakLevels
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_fairlightMixer)
             self->_fairlightMixer->ResetAllPeakLevels();
         self->_masterAudioPeaks.clear();
         for (FairlightSourceAPIRecord &record : self->_fairlightSources)
             record.peaks.clear();
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID networkAddress:(NSString *)address
 {
     NSString *trimmed = [address stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks) {
                 if (deck.deckID != deckID)
@@ -3173,12 +3368,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID switcherInput:(int64_t)inputID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3192,12 +3387,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)playHyperDeck:(int64_t)deckID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3211,12 +3406,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)recordHyperDeck:(int64_t)deckID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3230,12 +3425,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)stopHyperDeck:(int64_t)deckID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3249,12 +3444,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)jogHyperDeck:(int64_t)deckID frames:(NSInteger)frames
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (!self->_demo) {
             for (IBMDSwitcherHyperDeck *api : self->_hyperDeckAPIs) {
                 BMDSwitcherHyperDeckId candidateID = -1;
@@ -3264,12 +3459,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)shuttleHyperDeck:(int64_t)deckID speed:(NSInteger)speedPercent
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks) {
                 if (deck.deckID == deckID) {
@@ -3286,12 +3481,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID currentClip:(int64_t)clipID
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3305,12 +3500,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID loopedPlayback:(BOOL)enabled
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3324,12 +3519,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID singleClipPlayback:(BOOL)enabled
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3343,12 +3538,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID autoRollOnTake:(BOOL)enabled
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
                 if (deck.deckID == deckID)
@@ -3362,12 +3557,12 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)setHyperDeck:(int64_t)deckID autoRollFrameDelay:(NSUInteger)frames
 {
-    dispatch_async(_controlQueue, ^{
+    [self enqueueCommand:^{
         uint16_t frameDelay = (uint16_t)MIN(frames, (NSUInteger)UINT16_MAX);
         if (self->_demo) {
             for (DemoHyperDeck &deck : self->_demoHyperDecks)
@@ -3382,15 +3577,24 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
             }
         }
         [self publishFeatureStatesLocked];
-    });
+    }];
 }
 
 - (void)shutdown
 {
-    if (_shutdown)
+    [self shutdownFromDealloc:NO];
+}
+
+/// Tears the session down. Never dispatch_syncs onto its own queue (the last strong
+/// reference can drop on that queue), and an explicit shutdown from the main thread
+/// waits at most two seconds for a ConnectTo in progress instead of hanging AppKit.
+- (void)shutdownFromDealloc:(BOOL)fromDealloc
+{
+    if (_shutdown.exchange(true))
         return;
-    _shutdown = YES;
-    self.stateHandler = nil;
+    _sessionEpoch++;
+    if (!fromDealloc)
+        self.stateHandler = nil;
     if (_pollTimer) {
         dispatch_source_cancel(_pollTimer);
         _pollTimer = nil;
@@ -3399,30 +3603,50 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
         dispatch_source_cancel(_featureTimer);
         _featureTimer = nil;
     }
-    dispatch_sync(_controlQueue, ^{
-        [self disconnectLockedWithMessage:@""];
-        if (self->_discovery) {
-            self->_discovery->Release();
-            self->_discovery = nullptr;
+
+    __unsafe_unretained ATEMController *unsafeSelf = self;
+    void (^teardown)(void) = ^{
+        __unsafe_unretained ATEMController *target = unsafeSelf;
+        [target forgetDesiredAddressLocked];
+        [target disconnectLockedWithMessage:@""];
+        if (target->_discovery) {
+            target->_discovery->Release();
+            target->_discovery = nullptr;
         }
-    });
-    if (_switcherMonitor) {
-        _switcherMonitor->Release();
-        _switcherMonitor = nullptr;
-    }
-    if (_mixEffectBlockMonitor) {
-        _mixEffectBlockMonitor->Release();
-        _mixEffectBlockMonitor = nullptr;
-    }
-    if (_fairlightMixerMonitor) {
-        _fairlightMixerMonitor->Release();
-        _fairlightMixerMonitor = nullptr;
+        if (target->_switcherMonitor) {
+            target->_switcherMonitor->Release();
+            target->_switcherMonitor = nullptr;
+        }
+        if (target->_mixEffectBlockMonitor) {
+            target->_mixEffectBlockMonitor->Release();
+            target->_mixEffectBlockMonitor = nullptr;
+        }
+        if (target->_fairlightMixerMonitor) {
+            target->_fairlightMixerMonitor->Release();
+            target->_fairlightMixerMonitor = nullptr;
+        }
+    };
+
+    if (dispatch_get_specific(&kATEMControlQueueKey) == (__bridge void *)self) {
+        teardown();
+    } else if (fromDealloc) {
+        // Not on our queue, so this cannot deadlock; the object must outlive the block.
+        dispatch_sync(_controlQueue, teardown);
+    } else {
+        ATEMController *strongSelf = self; // keeps the object alive if the wait times out
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(_controlQueue, ^{
+            (void)strongSelf;
+            teardown();
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * (int64_t)NSEC_PER_SEC));
     }
 }
 
 - (void)dealloc
 {
-    [self shutdown];
+    [self shutdownFromDealloc:YES];
 }
 
 @end
