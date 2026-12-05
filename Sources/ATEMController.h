@@ -32,6 +32,11 @@ typedef NS_OPTIONS(uint32_t, ATEMMultiviewLayout) {
 FOUNDATION_EXPORT NSNotificationName const ATEMAudioStateDidChangeNotification;
 FOUNDATION_EXPORT NSNotificationName const ATEMHyperDeckStateDidChangeNotification;
 FOUNDATION_EXPORT NSNotificationName const ATEMStateDidChangeNotification;
+/// Posted on the main thread when the switcher refuses a command or a command cannot be
+/// applied. userInfo carries ATEMCommandOperationKey and ATEMCommandMessageKey.
+FOUNDATION_EXPORT NSNotificationName const ATEMCommandDidFailNotification;
+FOUNDATION_EXPORT NSString *const ATEMCommandOperationKey;
+FOUNDATION_EXPORT NSString *const ATEMCommandMessageKey;
 
 typedef NS_ENUM(NSUInteger, ATEMAudioMixOption) {
     ATEMAudioMixOptionOff = 0x00000001,
@@ -114,7 +119,10 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 @end
 
 @interface ATEMAuxState : NSObject
+/// Position in the switcher's aux list (0-based). Prefer outputID for automation.
 @property(nonatomic, readonly) NSUInteger index;
+/// The aux's own SDK input ID (8001 for Aux 1 on current models).
+@property(nonatomic, readonly) int64_t outputID;
 @property(nonatomic, copy, readonly) NSString *name;
 @property(nonatomic, readonly) int64_t sourceID;
 @property(nonatomic, readonly) uint32_t inputAvailabilityMask;
@@ -224,6 +232,10 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 @property(nonatomic, readonly, getter=isConnecting) BOOL connecting;
 /// The link dropped (or a connect failed) and the controller will retry the same address.
 @property(nonatomic, readonly, getter=isReconnecting) BOOL reconnecting;
+/// How many M/E blocks the switcher has, and which one Program/Preview, transitions
+/// and upstream keys in this snapshot (and the switching commands) address.
+@property(nonatomic, readonly) NSUInteger mixEffectCount;
+@property(nonatomic, readonly) NSUInteger activeMixEffectIndex;
 @property(nonatomic, readonly, getter=isDemo) BOOL demo;
 @property(nonatomic, copy, readonly) NSString *productName;
 @property(nonatomic, copy, readonly) NSString *statusMessage;
@@ -267,6 +279,8 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 - (void)connectToAddress:(NSString *)address;
 - (void)disconnect;
 - (void)enterDemoMode;
+/// Chooses the M/E that the switching commands and the published snapshot address.
+- (void)selectMixEffectBlock:(NSUInteger)index;
 
 - (void)setProgramInput:(int64_t)inputID;
 - (void)setPreviewInput:(int64_t)inputID;
@@ -282,8 +296,13 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 - (void)setDownstreamKey:(NSUInteger)index tied:(BOOL)tied;
 - (void)performDownstreamKeyAuto:(NSUInteger)index;
 - (void)setAuxOutput:(NSUInteger)index source:(int64_t)sourceID;
-/// Sets the switcher-stored long and short labels for an input or output endpoint.
-- (void)setLabelForInput:(int64_t)inputID longName:(NSString *)longName shortName:(NSString *)shortName;
+/// Routes the aux whose SDK input ID is auxOutputID. A missing aux, or a source the aux
+/// cannot take, is reported through ATEMCommandDidFailNotification instead of ignored.
+- (void)setAuxWithOutputID:(int64_t)auxOutputID source:(int64_t)sourceID;
+/// Sets the switcher-stored labels for an input or output endpoint. An empty or nil
+/// name leaves that half unchanged. Labels over the limits or with non-ASCII characters
+/// are refused (ATEMCommandDidFailNotification) rather than truncated by the switcher.
+- (void)setLabelForInput:(int64_t)inputID longName:(nullable NSString *)longName shortName:(nullable NSString *)shortName;
 /// Sets one colour generator. Hue is in degrees and wraps; saturation and luma clamp to 0...1.
 - (void)setColorGenerator:(NSUInteger)index
                       hue:(double)hue
@@ -327,6 +346,11 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 + (NSString *)runtimePath;
 
 @end
+
+FOUNDATION_EXPORT const NSUInteger kATEMLongLabelLimit;
+FOUNDATION_EXPORT const NSUInteger kATEMShortLabelLimit;
+/// nil if the pair can be stored as an ATEM label, otherwise a sentence saying why not.
+FOUNDATION_EXPORT NSString *_Nullable ATEMLabelValidationError(NSString *_Nullable longName, NSString *_Nullable shortName);
 
 FOUNDATION_EXPORT int ATEMRunSelfTest(void);
 FOUNDATION_EXPORT int ATEMPrintDiagnostics(void);

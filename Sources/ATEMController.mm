@@ -18,6 +18,9 @@ static NSString *const kATEMRuntimePath = @"/Library/Application Support/Blackma
 NSNotificationName const ATEMAudioStateDidChangeNotification = @"ATEMAudioStateDidChangeNotification";
 NSNotificationName const ATEMHyperDeckStateDidChangeNotification = @"ATEMHyperDeckStateDidChangeNotification";
 NSNotificationName const ATEMStateDidChangeNotification = @"ATEMStateDidChangeNotification";
+NSNotificationName const ATEMCommandDidFailNotification = @"ATEMCommandDidFailNotification";
+NSString *const ATEMCommandOperationKey = @"operation";
+NSString *const ATEMCommandMessageKey = @"message";
 
 
 @interface ATEMInputState ()
@@ -144,6 +147,10 @@ NSNotificationName const ATEMStateDidChangeNotification = @"ATEMStateDidChangeNo
 @property(nonatomic, readwrite) uint32_t inputAvailabilityMask;
 @end
 
+@interface ATEMAuxState ()
+@property(nonatomic, readwrite) int64_t outputID;
+@end
+
 @implementation ATEMAuxState
 - (instancetype)initWithIndex:(NSUInteger)index
                          name:(NSString *)name
@@ -156,6 +163,7 @@ NSNotificationName const ATEMStateDidChangeNotification = @"ATEMStateDidChangeNo
         _name = [name copy];
         _sourceID = sourceID;
         _inputAvailabilityMask = inputAvailabilityMask;
+        _outputID = 8001 + (int64_t)index;
     }
     return self;
 }
@@ -273,6 +281,8 @@ NSNotificationName const ATEMStateDidChangeNotification = @"ATEMStateDidChangeNo
 @property(nonatomic, readwrite, getter=isConnected) BOOL connected;
 @property(nonatomic, readwrite, getter=isConnecting) BOOL connecting;
 @property(nonatomic, readwrite, getter=isReconnecting) BOOL reconnecting;
+@property(nonatomic, readwrite) NSUInteger mixEffectCount;
+@property(nonatomic, readwrite) NSUInteger activeMixEffectIndex;
 @property(nonatomic, readwrite, getter=isDemo) BOOL demo;
 @property(nonatomic, copy, readwrite) NSString *productName;
 @property(nonatomic, copy, readwrite) NSString *statusMessage;
@@ -361,6 +371,49 @@ private:
     std::atomic<ULONG> refCount_;
 };
 
+/// A callback object that forwards every event of one SDK callback interface to one
+/// controller method. Used for the per-input (label) and per-aux (route) callbacks.
+template <typename Interface, typename EventType>
+class ForwardingMonitor final : public Interface
+{
+public:
+    using Handler = void (*)(ATEMController *owner, EventType eventType);
+    ForwardingMonitor(ATEMController *owner, REFIID iid, Handler handler)
+        : owner_(owner), iid_(iid), handler_(handler), refCount_(1) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID *value) override
+    {
+        if (!value)
+            return E_POINTER;
+        if (InterfaceIDsEqual(iid, iid_) || InterfaceIDEqualsUUID(iid, IUnknownUUID)) {
+            *value = static_cast<Interface *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *value = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef(void) override { return ++refCount_; }
+    ULONG STDMETHODCALLTYPE Release(void) override
+    {
+        ULONG count = --refCount_;
+        if (count == 0)
+            delete this;
+        return count;
+    }
+    HRESULT STDMETHODCALLTYPE Notify(EventType eventType) override
+    {
+        handler_(owner_, eventType);
+        return S_OK;
+    }
+
+private:
+    __unsafe_unretained ATEMController *owner_;
+    REFIID iid_;
+    Handler handler_;
+    std::atomic<ULONG> refCount_;
+};
+
 class FairlightMixerMonitor final : public IBMDSwitcherFairlightAudioMixerCallback
 {
 public:
@@ -419,6 +472,7 @@ struct AuxAPIRecord
 {
     int64_t inputID = 0;
     IBMDSwitcherInputAux *api = nullptr;
+    IBMDSwitcherInputAuxCallback *monitor = nullptr;
     __strong NSString *name = nil;
     uint32_t inputAvailabilityMask = 0;
 };
@@ -428,6 +482,7 @@ struct InputAPIRecord
     int64_t inputID = 0;
     BMDSwitcherPortType portType = bmdSwitcherPortTypeExternal;
     IBMDSwitcherInput *api = nullptr;
+    IBMDSwitcherInputCallback *monitor = nullptr;
 };
 
 struct ColorGeneratorAPIRecord
@@ -444,6 +499,7 @@ struct FairlightSourceAPIRecord
     IBMDSwitcherFairlightAudioSource *api = nullptr;
     FairlightSourceMonitor *monitor = nullptr;
     __strong NSString *name = nil;
+    NSUInteger ordinal = 0; // 0 for the first source of an input; names are derived at publish
     std::vector<double> levels;
     std::vector<double> peaks;
 };
@@ -599,9 +655,17 @@ static void EnsurePendingMultiviewWindowCount(PendingMultiview &pending, NSUInte
     uint64_t _reconnectToken;
     BOOL _reconnectPending;
     NSUInteger _healthFailures;
+    BOOL _publishScheduled;
+    ATEMTransitionStyle _requestedStyle;
+    CFAbsoluteTime _requestedStyleTime;
+    BOOL _inputTablesDirty;
 
     IBMDSwitcherDiscovery *_discovery;
     IBMDSwitcher *_switcher;
+    // Every M/E the switcher has (owned references). _mixEffectBlock is the one the
+    // console currently drives; it borrows from this vector and is never released alone.
+    std::vector<IBMDSwitcherMixEffectBlock *> _mixEffectBlocks;
+    NSUInteger _activeMixEffect;
     IBMDSwitcherMixEffectBlock *_mixEffectBlock;
     IBMDSwitcherTransitionParameters *_transitionParameters;
     IBMDSwitcherTransitionMixParameters *_mixParameters;
@@ -679,6 +743,7 @@ static void EnsurePendingMultiviewWindowCount(PendingMultiview &pending, NSUInte
          peakLevels:(const double *)peakLevels
           peakCount:(uint32_t)peakCount;
 - (void)switcherDisconnectedByDevice;
+- (void)inputPropertiesChanged;
 - (void)publishStateLocked;
 - (void)publishFeatureStatesLocked;
 - (NSArray<ATEMHyperDeckClipState *> *)clipsForHyperDeckLocked:(IBMDSwitcherHyperDeck *)api
@@ -709,10 +774,14 @@ HRESULT SwitcherMonitor::QueryInterface(REFIID iid, LPVOID *value)
 HRESULT SwitcherMonitor::Notify(BMDSwitcherEventType eventType, BMDSwitcherVideoMode coreVideoMode)
 {
     (void)coreVideoMode;
-    if (eventType == bmdSwitcherEventTypeDisconnected)
+    if (eventType == bmdSwitcherEventTypeDisconnected) {
         [owner_ switcherDisconnectedByDevice];
-    else
-        [owner_ sdkStateChanged];
+        return S_OK;
+    }
+    // A new video standard changes which sources each bus, aux and multiview can take.
+    if (eventType == bmdSwitcherEventTypeVideoModeChanged)
+        [owner_ inputPropertiesChanged];
+    [owner_ sdkStateChanged];
     return S_OK;
 }
 
@@ -890,8 +959,13 @@ static ATEMLabelTargetState *LabelTargetForID(NSArray<ATEMLabelTargetState *> *t
     return nil;
 }
 
-static const int64_t kDemoAuxLabelBase = 10000;
-static const int64_t kDemoMultiviewLabelBase = 11000;
+// Demo endpoints use the IDs a real ATEM reports (aux 8001+, multiview 9001+, colour
+// 2001/2002, media players 3010/3020, black 0) so anything built against demo mode
+// carries over to hardware unchanged.
+const NSUInteger kATEMLongLabelLimit = 20;
+const NSUInteger kATEMShortLabelLimit = 4;
+static const int64_t kDemoAuxLabelBase = 8001;
+static const int64_t kDemoMultiviewLabelBase = 9001;
 
 static ATEMHyperDeckConnectionStatus AppHyperDeckConnectionStatus(BMDSwitcherHyperDeckConnectionStatus status)
 {
@@ -1530,66 +1604,36 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     IBMDSwitcherMixEffectBlockIterator *meIterator = nullptr;
     if (FAILED(_switcher->CreateIterator(IID_IBMDSwitcherMixEffectBlockIterator, (void **)&meIterator)) || !meIterator)
         return NO;
-    HRESULT nextResult = meIterator->Next(&_mixEffectBlock);
+    IBMDSwitcherMixEffectBlock *block = nullptr;
+    while (meIterator->Next(&block) == S_OK && block) {
+        _mixEffectBlocks.push_back(block);
+        block = nullptr;
+    }
     meIterator->Release();
-    if (nextResult != S_OK || !_mixEffectBlock)
+    if (_mixEffectBlocks.empty())
         return NO;
-    _mixEffectBlock->AddCallback(_mixEffectBlockMonitor);
-
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionParameters, (void **)&_transitionParameters);
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionMixParameters, (void **)&_mixParameters);
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionDipParameters, (void **)&_dipParameters);
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionWipeParameters, (void **)&_wipeParameters);
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionDVEParameters, (void **)&_dveParameters);
-    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionStingerParameters, (void **)&_stingerParameters);
-
-    BMDSwitcherInputAvailability meAvailability = bmdSwitcherInputAvailabilityMixEffectBlock0;
-    _mixEffectBlock->GetInputAvailabilityMask(&meAvailability);
-    _mixEffectInputAvailabilityMask = (uint32_t)meAvailability;
-    NSMutableArray<ATEMInputState *> *inputs = [NSMutableArray array];
-    NSMutableArray<ATEMLabelTargetState *> *labelTargets = [NSMutableArray array];
-    NSMutableDictionary<NSNumber *, NSString *> *inputNames = [NSMutableDictionary dictionary];
+    // Keeps the operator's M/E across a reconnect when the switcher still has it.
+    [self attachMixEffectLocked:MIN(_activeMixEffect, _mixEffectBlocks.size() - 1)];
     IBMDSwitcherInputIterator *inputIterator = nullptr;
     if (SUCCEEDED(_switcher->CreateIterator(IID_IBMDSwitcherInputIterator, (void **)&inputIterator)) && inputIterator) {
         IBMDSwitcherInput *input = nullptr;
         while (inputIterator->Next(&input) == S_OK && input) {
             BMDSwitcherInputId inputID = 0;
-            BMDSwitcherInputAvailability availability = (BMDSwitcherInputAvailability)0;
             BMDSwitcherPortType portType = bmdSwitcherPortTypeExternal;
-            CFStringRef longName = nullptr;
-            CFStringRef shortName = nullptr;
             input->GetInputId(&inputID);
-            input->GetInputAvailability(&availability);
             input->GetPortType(&portType);
-            input->GetLongName(&longName);
-            input->GetShortName(&shortName);
-            NSString *longValue = StringFromOwnedCFString(longName);
-            NSString *shortValue = StringFromOwnedCFString(shortName);
-            NSString *displayName = longValue.length
-                ? longValue
-                : (shortValue.length ? shortValue : [NSString stringWithFormat:@"Input %lld", inputID]);
-            NSString *shortDisplayName = shortValue.length ? shortValue : displayName;
-            inputNames[@(inputID)] = displayName;
-            [labelTargets addObject:[ATEMLabelTargetState targetWithInputID:inputID
-                                                                   longName:displayName
-                                                                  shortName:shortDisplayName
-                                                                   typeName:PortTypeName(portType)
-                                                                     output:IsOutputPortType(portType)]];
 
             InputAPIRecord inputRecord;
             inputRecord.inputID = inputID;
             inputRecord.portType = portType;
             inputRecord.api = input;
+            // Name changes made by any client (ATEM Software Control, Companion, a
+            // panel) arrive here, so labels never go stale until the next reconnect.
+            inputRecord.monitor = new ForwardingMonitor<IBMDSwitcherInputCallback, BMDSwitcherInputEventType>(
+                self, IID_IBMDSwitcherInputCallback,
+                [](ATEMController *owner, BMDSwitcherInputEventType) { [owner inputPropertiesChanged]; });
+            input->AddCallback(inputRecord.monitor);
             _inputAPIs.push_back(inputRecord);
-
-            if (portType != bmdSwitcherPortTypeAuxOutput &&
-                portType != bmdSwitcherPortTypeMultiview &&
-                (uint32_t)availability != 0) {
-                [inputs addObject:[[ATEMInputState alloc] initWithID:inputID
-                                                          longName:longValue.length ? longValue : [NSString stringWithFormat:@"Input %lld", inputID]
-                                                         shortName:shortValue.length ? shortValue : longValue
-                                                  availabilityMask:(uint32_t)availability]];
-            }
 
             if (portType == bmdSwitcherPortTypeColorGenerator) {
                 IBMDSwitcherInputColor *colorGenerator = nullptr;
@@ -1598,7 +1642,6 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
                     ColorGeneratorAPIRecord record;
                     record.inputID = inputID;
                     record.api = colorGenerator;
-                    record.name = displayName;
                     _colorGeneratorAPIs.push_back(record);
                 }
             }
@@ -1609,10 +1652,14 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
                     AuxAPIRecord record;
                     record.inputID = inputID;
                     record.api = aux;
-                    record.name = longValue.length ? longValue : [NSString stringWithFormat:@"Aux %lu", (unsigned long)_auxAPIs.size() + 1];
                     BMDSwitcherInputAvailability auxAvailability = (BMDSwitcherInputAvailability)0;
                     aux->GetInputAvailabilityMask(&auxAvailability);
                     record.inputAvailabilityMask = (uint32_t)auxAvailability;
+                    // Route changes from any client publish at once instead of on the next poll.
+                    record.monitor = new ForwardingMonitor<IBMDSwitcherInputAuxCallback, BMDSwitcherInputAuxEventType>(
+                        self, IID_IBMDSwitcherInputAuxCallback,
+                        [](ATEMController *owner, BMDSwitcherInputAuxEventType) { [owner sdkStateChanged]; });
+                    aux->AddCallback(record.monitor);
                     _auxAPIs.push_back(record);
                 }
             }
@@ -1620,20 +1667,8 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
         }
         inputIterator->Release();
     }
-    _inputStates = [inputs copy];
-    _labelStates = [labelTargets copy];
-    _inputNamesByID = [inputNames copy];
+    [self rebuildInputTablesLocked];
     _pendingColorGenerators.resize(_colorGeneratorAPIs.size());
-
-    IBMDSwitcherKeyIterator *keyIterator = nullptr;
-    if (SUCCEEDED(_mixEffectBlock->CreateIterator(IID_IBMDSwitcherKeyIterator, (void **)&keyIterator)) && keyIterator) {
-        IBMDSwitcherKey *key = nullptr;
-        while (keyIterator->Next(&key) == S_OK && key) {
-            _upstreamKeyAPIs.push_back(key);
-            key = nullptr;
-        }
-        keyIterator->Release();
-    }
 
     IBMDSwitcherDownstreamKeyIterator *dskIterator = nullptr;
     if (SUCCEEDED(_switcher->CreateIterator(IID_IBMDSwitcherDownstreamKeyIterator, (void **)&dskIterator)) && dskIterator) {
@@ -1684,10 +1719,7 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
                         record.sourceID = sourceID;
                         record.api = source;
                         record.monitor = new FairlightSourceMonitor(self, inputID, sourceID);
-                        NSString *baseName = _inputNamesByID[@(inputID)] ?: InputNameForID(_inputStates, inputID);
-                        record.name = sourceNumber == 0
-                            ? baseName
-                            : [NSString stringWithFormat:@"%@ %lu", baseName, (unsigned long)sourceNumber + 1];
+                        record.ordinal = sourceNumber;
                         source->AddCallback(record.monitor);
                         _fairlightSources.push_back(record);
                         ++sourceNumber;
@@ -1715,6 +1747,148 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     }
 
     return YES;
+}
+
+/// Re-reads every endpoint's names and availability from the switcher and rebuilds
+/// the input, label, aux-name and colour-generator-name tables. Runs at connect, after
+/// a video standard change, and whenever any client renames an endpoint.
+- (void)rebuildInputTablesLocked
+{
+    _inputTablesDirty = NO;
+    NSMutableArray<ATEMInputState *> *inputs = [NSMutableArray array];
+    NSMutableArray<ATEMLabelTargetState *> *labelTargets = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSString *> *inputNames = [NSMutableDictionary dictionary];
+    for (const InputAPIRecord &record : _inputAPIs) {
+        if (!record.api)
+            continue;
+        BMDSwitcherInputAvailability availability = (BMDSwitcherInputAvailability)0;
+        CFStringRef longName = nullptr;
+        CFStringRef shortName = nullptr;
+        record.api->GetInputAvailability(&availability);
+        record.api->GetLongName(&longName);
+        record.api->GetShortName(&shortName);
+        NSString *longValue = StringFromOwnedCFString(longName);
+        NSString *shortValue = StringFromOwnedCFString(shortName);
+        NSString *displayName = longValue.length
+            ? longValue
+            : (shortValue.length ? shortValue : [NSString stringWithFormat:@"Input %lld", record.inputID]);
+        inputNames[@(record.inputID)] = displayName;
+        // The real short name, even when empty, so editing a long name never writes a
+        // long string into the 4-character slot.
+        [labelTargets addObject:[ATEMLabelTargetState targetWithInputID:record.inputID
+                                                               longName:displayName
+                                                              shortName:shortValue ?: @""
+                                                               typeName:PortTypeName(record.portType)
+                                                                 output:IsOutputPortType(record.portType)]];
+
+        // Multiview outputs stay in the source list: an aux can carry a multiview,
+        // and every bus filters this list by its own availability mask.
+        if (record.portType != bmdSwitcherPortTypeAuxOutput && (uint32_t)availability != 0) {
+            [inputs addObject:[[ATEMInputState alloc] initWithID:record.inputID
+                                                        longName:longValue.length ? longValue : displayName
+                                                       shortName:shortValue.length ? shortValue : displayName
+                                                availabilityMask:(uint32_t)availability]];
+        }
+    }
+    for (AuxAPIRecord &record : _auxAPIs) {
+        NSString *name = inputNames[@(record.inputID)];
+        record.name = name.length ? name : [NSString stringWithFormat:@"Aux %lld", record.inputID % 1000];
+        if (record.api) {
+            BMDSwitcherInputAvailability auxAvailability = (BMDSwitcherInputAvailability)0;
+            if (SUCCEEDED(record.api->GetInputAvailabilityMask(&auxAvailability)))
+                record.inputAvailabilityMask = (uint32_t)auxAvailability;
+        }
+    }
+    for (ColorGeneratorAPIRecord &record : _colorGeneratorAPIs)
+        record.name = inputNames[@(record.inputID)] ?: [NSString stringWithFormat:@"Color %lld", record.inputID % 1000];
+    if (_mixEffectBlock) {
+        BMDSwitcherInputAvailability meAvailability = (BMDSwitcherInputAvailability)0;
+        if (SUCCEEDED(_mixEffectBlock->GetInputAvailabilityMask(&meAvailability)))
+            _mixEffectInputAvailabilityMask = (uint32_t)meAvailability;
+    }
+    _inputStates = [inputs copy];
+    _labelStates = [labelTargets copy];
+    _inputNamesByID = [inputNames copy];
+}
+
+- (void)inputPropertiesChanged
+{
+    // A rename burst (another client applying a whole show's labels) becomes one rebuild.
+    dispatch_async(_controlQueue, ^{
+        if (!self->_switcher || self->_inputTablesDirty)
+            return;
+        self->_inputTablesDirty = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), self->_controlQueue, ^{
+            if (!self->_switcher || !self->_inputTablesDirty)
+                return;
+            [self rebuildInputTablesLocked];
+            [self publishStateLocked];
+            [self publishFeatureStatesLocked];
+        });
+    });
+}
+
+/// Points the console at one M/E: its callback, transition parameters, availability
+/// mask and upstream keys. The other M/Es stay enumerated but unobserved.
+- (void)attachMixEffectLocked:(NSUInteger)index
+{
+    [self detachMixEffectLocked];
+    if (index >= _mixEffectBlocks.size())
+        return;
+    _activeMixEffect = index;
+    _mixEffectBlock = _mixEffectBlocks[index];
+    _mixEffectBlock->AddCallback(_mixEffectBlockMonitor);
+
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionParameters, (void **)&_transitionParameters);
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionMixParameters, (void **)&_mixParameters);
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionDipParameters, (void **)&_dipParameters);
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionWipeParameters, (void **)&_wipeParameters);
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionDVEParameters, (void **)&_dveParameters);
+    _mixEffectBlock->QueryInterface(IID_IBMDSwitcherTransitionStingerParameters, (void **)&_stingerParameters);
+
+    BMDSwitcherInputAvailability meAvailability = (BMDSwitcherInputAvailability)0;
+    _mixEffectInputAvailabilityMask = SUCCEEDED(_mixEffectBlock->GetInputAvailabilityMask(&meAvailability))
+        ? (uint32_t)meAvailability : 0xFFFFFFFFU;
+
+    IBMDSwitcherKeyIterator *keyIterator = nullptr;
+    if (SUCCEEDED(_mixEffectBlock->CreateIterator(IID_IBMDSwitcherKeyIterator, (void **)&keyIterator)) && keyIterator) {
+        IBMDSwitcherKey *key = nullptr;
+        while (keyIterator->Next(&key) == S_OK && key) {
+            _upstreamKeyAPIs.push_back(key);
+            key = nullptr;
+        }
+        keyIterator->Release();
+    }
+}
+
+- (void)detachMixEffectLocked
+{
+    for (IBMDSwitcherKey *key : _upstreamKeyAPIs)
+        key->Release();
+    _upstreamKeyAPIs.clear();
+    if (_transitionParameters) { _transitionParameters->Release(); _transitionParameters = nullptr; }
+    if (_mixParameters) { _mixParameters->Release(); _mixParameters = nullptr; }
+    if (_dipParameters) { _dipParameters->Release(); _dipParameters = nullptr; }
+    if (_wipeParameters) { _wipeParameters->Release(); _wipeParameters = nullptr; }
+    if (_dveParameters) { _dveParameters->Release(); _dveParameters = nullptr; }
+    if (_stingerParameters) { _stingerParameters->Release(); _stingerParameters = nullptr; }
+    if (_mixEffectBlock) {
+        _mixEffectBlock->RemoveCallback(_mixEffectBlockMonitor);
+        _mixEffectBlock = nullptr; // borrowed from _mixEffectBlocks
+    }
+    _mixEffectInputAvailabilityMask = 0;
+}
+
+- (void)selectMixEffectBlock:(NSUInteger)index
+{
+    // Not a switcher write, so it is not dropped while connecting; it only changes
+    // which M/E the next commands and snapshots address.
+    dispatch_async(_controlQueue, ^{
+        if (self->_demo || index >= self->_mixEffectBlocks.size() || index == self->_activeMixEffect)
+            return;
+        [self attachMixEffectLocked:index];
+        [self publishStateLocked];
+    });
 }
 
 - (void)disconnect
@@ -1811,6 +1985,11 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     _pendingColorGenerators.clear();
 
     for (AuxAPIRecord &record : _auxAPIs) {
+        if (record.api && record.monitor)
+            record.api->RemoveCallback(record.monitor);
+        if (record.monitor)
+            record.monitor->Release();
+        record.monitor = nullptr;
         if (record.api)
             record.api->Release();
         record.api = nullptr;
@@ -1820,30 +1999,25 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     _auxAPIs.clear();
 
     for (InputAPIRecord &record : _inputAPIs) {
+        if (record.api && record.monitor)
+            record.api->RemoveCallback(record.monitor);
+        if (record.monitor)
+            record.monitor->Release();
+        record.monitor = nullptr;
         if (record.api)
             record.api->Release();
         record.api = nullptr;
     }
     _inputAPIs.clear();
 
-    for (IBMDSwitcherKey *key : _upstreamKeyAPIs)
-        key->Release();
-    _upstreamKeyAPIs.clear();
     for (IBMDSwitcherDownstreamKey *dsk : _downstreamKeyAPIs)
         dsk->Release();
     _downstreamKeyAPIs.clear();
 
-    if (_transitionParameters) { _transitionParameters->Release(); _transitionParameters = nullptr; }
-    if (_mixParameters) { _mixParameters->Release(); _mixParameters = nullptr; }
-    if (_dipParameters) { _dipParameters->Release(); _dipParameters = nullptr; }
-    if (_wipeParameters) { _wipeParameters->Release(); _wipeParameters = nullptr; }
-    if (_dveParameters) { _dveParameters->Release(); _dveParameters = nullptr; }
-    if (_stingerParameters) { _stingerParameters->Release(); _stingerParameters = nullptr; }
-    if (_mixEffectBlock) {
-        _mixEffectBlock->RemoveCallback(_mixEffectBlockMonitor);
-        _mixEffectBlock->Release();
-        _mixEffectBlock = nullptr;
-    }
+    [self detachMixEffectLocked];
+    for (IBMDSwitcherMixEffectBlock *block : _mixEffectBlocks)
+        block->Release();
+    _mixEffectBlocks.clear();
     if (_switcher) {
         _switcher->RemoveCallback(_switcherMonitor);
         _switcher->Release();
@@ -1863,9 +2037,17 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 
 - (void)sdkStateChanged
 {
+    // M/E events arrive at frame rate during a transition. Publishing every one of them
+    // (a full sweep, multiviews included) flooded the main thread; ~30 Hz is plenty.
     dispatch_async(_controlQueue, ^{
-        if (self->_switcher)
-            [self publishStateLocked];
+        if (!self->_switcher || self->_publishScheduled)
+            return;
+        self->_publishScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), self->_controlQueue, ^{
+            self->_publishScheduled = NO;
+            if (self->_switcher)
+                [self publishStateLocked];
+        });
     });
 }
 
@@ -1944,9 +2126,10 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
                                         @"Camera 5", @"Camera 6", @"Camera 7", @"Camera 8",
                                         @"Black", @"Color 1", @"Color 2", @"Media Player 1", @"Media Player 2"];
         NSMutableArray<ATEMInputState *> *inputs = [NSMutableArray array];
+        static const int64_t kDemoInputIDs[] = {1, 2, 3, 4, 5, 6, 7, 8, 0, 2001, 2002, 3010, 3020};
         [names enumerateObjectsUsingBlock:^(NSString *name, NSUInteger index, BOOL *stop) {
             (void)stop;
-            int64_t inputID = (int64_t)index + 1;
+            int64_t inputID = kDemoInputIDs[index];
             [inputs addObject:[[ATEMInputState alloc] initWithID:inputID
                                                        longName:name
                                                       shortName:name
@@ -1998,16 +2181,16 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
         self->_demoAuxSources = std::vector<int64_t>(2, 1);
         self->_demoColorGenerators.clear();
         {
-            // Input IDs 10 and 11 are "Color 1" and "Color 2" in the demo input list above.
+            // Input IDs 2001 and 2002 are "Color 1" and "Color 2", as on a real ATEM.
             DemoColorGenerator colorOne;
-            colorOne.inputID = 10;
+            colorOne.inputID = 2001;
             colorOne.name = @"Color 1";
             colorOne.hue = 0.0;
             colorOne.saturation = 0.0;
             colorOne.luma = 0.5;  // neutral 50% gray
             self->_demoColorGenerators.push_back(colorOne);
             DemoColorGenerator colorTwo;
-            colorTwo.inputID = 11;
+            colorTwo.inputID = 2002;
             colorTwo.name = @"Color 2";
             colorTwo.hue = 205.0;
             colorTwo.saturation = 0.82;
@@ -2067,6 +2250,8 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     state.connected = (_switcher != nullptr) || _demo;
     state.connecting = _connecting;
     state.reconnecting = _reconnectPending;
+    state.mixEffectCount = _demo ? 1 : _mixEffectBlocks.size();
+    state.activeMixEffectIndex = _demo ? 0 : _activeMixEffect;
     state.demo = _demo;
     state.productName = _productName ?: @"";
     state.statusMessage = _statusMessage ?: @"";
@@ -2258,10 +2443,12 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
         for (NSUInteger index = 0; index < _auxAPIs.size(); ++index) {
             BMDSwitcherInputId sourceID = -1;
             _auxAPIs[index].api->GetInputSource(&sourceID);
-            [auxes addObject:[[ATEMAuxState alloc] initWithIndex:index
-                                                           name:_auxAPIs[index].name ?: [NSString stringWithFormat:@"Aux %lu", (unsigned long)index + 1]
-                                                       sourceID:sourceID
-                                          inputAvailabilityMask:_auxAPIs[index].inputAvailabilityMask]];
+            ATEMAuxState *aux = [[ATEMAuxState alloc] initWithIndex:index
+                                                               name:_auxAPIs[index].name ?: [NSString stringWithFormat:@"Aux %lu", (unsigned long)index + 1]
+                                                           sourceID:sourceID
+                                              inputAvailabilityMask:_auxAPIs[index].inputAvailabilityMask];
+            aux.outputID = _auxAPIs[index].inputID;
+            [auxes addObject:aux];
         }
         if (_pendingColorGenerators.size() < _colorGeneratorAPIs.size())
             _pendingColorGenerators.resize(_colorGeneratorAPIs.size());
@@ -2595,7 +2782,10 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
             ATEMAudioChannelState *channel = [[ATEMAudioChannelState alloc] init];
             channel.inputID = record.inputID;
             channel.sourceID = record.sourceID;
-            channel.name = record.name ?: _inputNamesByID[@(record.inputID)] ?: InputNameForID(_inputStates, record.inputID);
+            NSString *baseName = _inputNamesByID[@(record.inputID)] ?: InputNameForID(_inputStates, record.inputID);
+            channel.name = record.ordinal == 0
+                ? baseName
+                : [NSString stringWithFormat:@"%@ %lu", baseName, (unsigned long)record.ordinal + 1];
             bool active = false;
             double faderGain = 0;
             double pan = 0;
@@ -2751,11 +2941,45 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     });
 }
 
+/// Every switcher write goes through here. A refused command (a cut during an FTB, a
+/// source a bus cannot take, an M/E the switcher does not have) is surfaced in the
+/// status line and as ATEMCommandDidFailNotification instead of looking like a slow one.
+- (BOOL)checkResultLocked:(HRESULT)result operation:(NSString *)operation
+{
+    if (SUCCEEDED(result))
+        return YES;
+    [self reportCommandFailureLocked:[NSString stringWithFormat:@"The switcher refused %@ (0x%08X).",
+                                      operation, (unsigned)result]
+                           operation:operation];
+    return NO;
+}
+
+- (void)reportCommandFailureLocked:(NSString *)message operation:(NSString *)operation
+{
+    _statusMessage = message;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:ATEMCommandDidFailNotification
+                                                            object:self
+                                                          userInfo:@{ATEMCommandOperationKey: operation,
+                                                                     ATEMCommandMessageKey: message}];
+    });
+}
+
+- (BOOL)requireMixEffectLocked:(NSString *)operation
+{
+    if (_mixEffectBlock)
+        return YES;
+    [self reportCommandFailureLocked:[NSString stringWithFormat:@"Cannot %@: no switcher is connected.", operation]
+                           operation:operation];
+    return NO;
+}
+
 - (void)setProgramInput:(int64_t)inputID
 {
     [self enqueueCommand:^{
         if (self->_demo) self->_demoProgram = inputID;
-        else if (self->_mixEffectBlock) self->_mixEffectBlock->SetProgramInput(inputID);
+        else if ([self requireMixEffectLocked:@"set Program"])
+            [self checkResultLocked:self->_mixEffectBlock->SetProgramInput(inputID) operation:@"the Program source"];
         [self publishStateLocked];
     }];
 }
@@ -2764,7 +2988,8 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo) self->_demoPreview = inputID;
-        else if (self->_mixEffectBlock) self->_mixEffectBlock->SetPreviewInput(inputID);
+        else if ([self requireMixEffectLocked:@"set Preview"])
+            [self checkResultLocked:self->_mixEffectBlock->SetPreviewInput(inputID) operation:@"the Preview source"];
         [self publishStateLocked];
     }];
 }
@@ -2773,7 +2998,8 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo) std::swap(self->_demoProgram, self->_demoPreview);
-        else if (self->_mixEffectBlock) self->_mixEffectBlock->PerformCut();
+        else if ([self requireMixEffectLocked:@"cut"])
+            [self checkResultLocked:self->_mixEffectBlock->PerformCut() operation:@"the cut"];
         [self publishStateLocked];
     }];
 }
@@ -2782,18 +3008,23 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo) {
+            if (self->_demoInTransition)
+                return;
             self->_demoInTransition = YES;
             self->_demoTransitionPosition = 0.5;
             [self publishStateLocked];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 450 * NSEC_PER_MSEC), self->_controlQueue, ^{
-                if (!self->_demo) return;
+            uint64_t epoch = self->_sessionEpoch.load();
+            uint32_t rate = MAX(1U, self->_demoRate);
+            int64_t delay = (int64_t)rate * (int64_t)NSEC_PER_SEC / 25;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), self->_controlQueue, ^{
+                if (!self->_demo || epoch != self->_sessionEpoch.load() || !self->_demoInTransition) return;
                 std::swap(self->_demoProgram, self->_demoPreview);
                 self->_demoInTransition = NO;
                 self->_demoTransitionPosition = 0;
                 [self publishStateLocked];
             });
-        } else if (self->_mixEffectBlock) {
-            self->_mixEffectBlock->PerformAutoTransition();
+        } else if ([self requireMixEffectLocked:@"run an auto transition"]) {
+            [self checkResultLocked:self->_mixEffectBlock->PerformAutoTransition() operation:@"the auto transition"];
             [self publishStateLocked];
         }
     }];
@@ -2803,7 +3034,8 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo) self->_demoFTB = !self->_demoFTB;
-        else if (self->_mixEffectBlock) self->_mixEffectBlock->PerformFadeToBlack();
+        else if ([self requireMixEffectLocked:@"fade to black"])
+            [self checkResultLocked:self->_mixEffectBlock->PerformFadeToBlack() operation:@"fade to black"];
         [self publishStateLocked];
     }];
 }
@@ -2830,8 +3062,16 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 - (void)setNextTransitionStyle:(ATEMTransitionStyle)style
 {
     [self enqueueCommand:^{
-        if (self->_demo) self->_demoStyle = style;
-        else if (self->_transitionParameters) self->_transitionParameters->SetNextTransitionStyle(SDKTransitionStyle(style));
+        if (self->_demo) {
+            self->_demoStyle = style;
+        } else if (self->_transitionParameters &&
+                   [self checkResultLocked:self->_transitionParameters->SetNextTransitionStyle(SDKTransitionStyle(style))
+                                 operation:@"the transition style"]) {
+            // Until the switcher acknowledges, GetNextTransitionStyle still returns the
+            // old style; a rate typed right after picking DIP must still go to DIP.
+            self->_requestedStyle = style;
+            self->_requestedStyleTime = CFAbsoluteTimeGetCurrent();
+        }
         [self publishStateLocked];
     }];
 }
@@ -2842,7 +3082,9 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
         selection = ATEMTransitionSelectionBackground;
     [self enqueueCommand:^{
         if (self->_demo) self->_demoSelection = selection;
-        else if (self->_transitionParameters) self->_transitionParameters->SetNextTransitionSelection(SDKTransitionSelection(selection));
+        else if (self->_transitionParameters)
+            [self checkResultLocked:self->_transitionParameters->SetNextTransitionSelection(SDKTransitionSelection(selection))
+                          operation:@"the next-transition selection"];
         [self publishStateLocked];
     }];
 }
@@ -2855,25 +3097,30 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
             self->_demoRate = safeFrames;
         } else if (self->_transitionParameters) {
             BMDSwitcherTransitionStyle style = bmdSwitcherTransitionStyleMix;
-            self->_transitionParameters->GetNextTransitionStyle(&style);
+            if (CFAbsoluteTimeGetCurrent() - self->_requestedStyleTime < 1.0)
+                style = SDKTransitionStyle(self->_requestedStyle);
+            else
+                self->_transitionParameters->GetNextTransitionStyle(&style);
+            HRESULT result = E_FAIL;
             switch (style) {
                 case bmdSwitcherTransitionStyleDip:
-                    if (self->_dipParameters) self->_dipParameters->SetRate(safeFrames);
+                    if (self->_dipParameters) result = self->_dipParameters->SetRate(safeFrames);
                     break;
                 case bmdSwitcherTransitionStyleWipe:
-                    if (self->_wipeParameters) self->_wipeParameters->SetRate(safeFrames);
+                    if (self->_wipeParameters) result = self->_wipeParameters->SetRate(safeFrames);
                     break;
                 case bmdSwitcherTransitionStyleDVE:
-                    if (self->_dveParameters) self->_dveParameters->SetRate(safeFrames);
+                    if (self->_dveParameters) result = self->_dveParameters->SetRate(safeFrames);
                     break;
                 case bmdSwitcherTransitionStyleStinger:
-                    if (self->_stingerParameters) self->_stingerParameters->SetMixRate(safeFrames);
+                    if (self->_stingerParameters) result = self->_stingerParameters->SetMixRate(safeFrames);
                     break;
                 case bmdSwitcherTransitionStyleMix:
                 default:
-                    if (self->_mixParameters) self->_mixParameters->SetRate(safeFrames);
+                    if (self->_mixParameters) result = self->_mixParameters->SetRate(safeFrames);
                     break;
             }
+            [self checkResultLocked:result operation:@"the transition rate"];
         }
         [self publishStateLocked];
     }];
@@ -2886,10 +3133,14 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
             self->_demoVideoMode = videoMode;
         } else if (self->_switcher) {
             bool supported = false;
-            if (SUCCEEDED(self->_switcher->DoesSupportVideoMode((BMDSwitcherVideoMode)videoMode, &supported)) && supported)
-                self->_switcher->SetVideoMode((BMDSwitcherVideoMode)videoMode);
-            else
-                self->_statusMessage = @"That video standard is not supported by this switcher.";
+            if (SUCCEEDED(self->_switcher->DoesSupportVideoMode((BMDSwitcherVideoMode)videoMode, &supported)) && supported) {
+                if ([self checkResultLocked:self->_switcher->SetVideoMode((BMDSwitcherVideoMode)videoMode)
+                                  operation:@"the video standard"])
+                    self->_statusMessage = @"Video standard change sent.";
+            } else {
+                [self reportCommandFailureLocked:@"That video standard is not supported by this switcher."
+                                       operation:@"the video standard"];
+            }
         }
         [self publishStateLocked];
     }];
@@ -2899,7 +3150,12 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo && index < self->_demoKeys.size()) self->_demoKeys[index] = onAir;
-        else if (index < self->_upstreamKeyAPIs.size()) self->_upstreamKeyAPIs[index]->SetOnAir(onAir);
+        else if (index < self->_upstreamKeyAPIs.size())
+            [self checkResultLocked:self->_upstreamKeyAPIs[index]->SetOnAir(onAir)
+                          operation:[NSString stringWithFormat:@"key %lu on air", (unsigned long)index + 1]];
+        else if (!self->_demo)
+            [self reportCommandFailureLocked:[NSString stringWithFormat:@"Key %lu does not exist on this M/E.", (unsigned long)index + 1]
+                                   operation:@"upstream key"];
         [self publishStateLocked];
     }];
 }
@@ -2908,7 +3164,9 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKOnAir.size()) self->_demoDSKOnAir[index] = onAir;
-        else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->SetOnAir(onAir);
+        else if (index < self->_downstreamKeyAPIs.size())
+            [self checkResultLocked:self->_downstreamKeyAPIs[index]->SetOnAir(onAir)
+                          operation:[NSString stringWithFormat:@"DSK %lu on air", (unsigned long)index + 1]];
         [self publishStateLocked];
     }];
 }
@@ -2917,7 +3175,9 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKTied.size()) self->_demoDSKTied[index] = tied;
-        else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->SetTie(tied);
+        else if (index < self->_downstreamKeyAPIs.size())
+            [self checkResultLocked:self->_downstreamKeyAPIs[index]->SetTie(tied)
+                          operation:[NSString stringWithFormat:@"DSK %lu tie", (unsigned long)index + 1]];
         [self publishStateLocked];
     }];
 }
@@ -2926,7 +3186,9 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 {
     [self enqueueCommand:^{
         if (self->_demo && index < self->_demoDSKOnAir.size()) self->_demoDSKOnAir[index] = !self->_demoDSKOnAir[index];
-        else if (index < self->_downstreamKeyAPIs.size()) self->_downstreamKeyAPIs[index]->PerformAutoTransition();
+        else if (index < self->_downstreamKeyAPIs.size())
+            [self checkResultLocked:self->_downstreamKeyAPIs[index]->PerformAutoTransition()
+                          operation:[NSString stringWithFormat:@"DSK %lu auto", (unsigned long)index + 1]];
         [self publishStateLocked];
     }];
 }
@@ -2934,10 +3196,71 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
 - (void)setAuxOutput:(NSUInteger)index source:(int64_t)sourceID
 {
     [self enqueueCommand:^{
-        if (self->_demo && index < self->_demoAuxSources.size()) self->_demoAuxSources[index] = sourceID;
-        else if (index < self->_auxAPIs.size()) self->_auxAPIs[index].api->SetInputSource(sourceID);
+        [self setAuxLockedAtIndex:index source:sourceID];
         [self publishStateLocked];
     }];
+}
+
+- (void)setAuxWithOutputID:(int64_t)auxOutputID source:(int64_t)sourceID
+{
+    [self enqueueCommand:^{
+        NSUInteger index = NSNotFound;
+        if (self->_demo) {
+            if (auxOutputID >= kDemoAuxLabelBase && (NSUInteger)(auxOutputID - kDemoAuxLabelBase) < self->_demoAuxSources.size())
+                index = (NSUInteger)(auxOutputID - kDemoAuxLabelBase);
+        } else {
+            for (NSUInteger candidate = 0; candidate < self->_auxAPIs.size(); ++candidate)
+                if (self->_auxAPIs[candidate].inputID == auxOutputID)
+                    index = candidate;
+        }
+        if (index == NSNotFound)
+            [self reportCommandFailureLocked:[NSString stringWithFormat:@"This switcher has no aux with ID %lld.", auxOutputID]
+                                   operation:@"aux route"];
+        else
+            [self setAuxLockedAtIndex:index source:sourceID];
+        [self publishStateLocked];
+    }];
+}
+
+/// Validates the aux index and that the aux can take the source before writing, so a
+/// bad index or source is an explicit failure rather than a silent no-op.
+- (BOOL)setAuxLockedAtIndex:(NSUInteger)index source:(int64_t)sourceID
+{
+    NSUInteger count = _demo ? _demoAuxSources.size() : _auxAPIs.size();
+    if (index >= count) {
+        [self reportCommandFailureLocked:[NSString stringWithFormat:@"Aux %lu does not exist; this switcher has %lu.",
+                                          (unsigned long)index + 1, (unsigned long)count]
+                               operation:@"aux route"];
+        return NO;
+    }
+    if (_demo) {
+        _demoAuxSources[index] = sourceID;
+        return YES;
+    }
+    AuxAPIRecord &record = _auxAPIs[index];
+    if (![self source:sourceID isAvailableForMask:record.inputAvailabilityMask]) {
+        [self reportCommandFailureLocked:[NSString stringWithFormat:@"%@ cannot take source %lld (%@).",
+                                          record.name, sourceID, _inputNamesByID[@(sourceID)] ?: @"unknown source"]
+                               operation:@"aux route"];
+        return NO;
+    }
+    return [self checkResultLocked:record.api->SetInputSource(sourceID)
+                         operation:[NSString stringWithFormat:@"the %@ route", record.name]];
+}
+
+- (BOOL)source:(int64_t)sourceID isAvailableForMask:(uint32_t)mask
+{
+    if (mask == 0)
+        return YES; // availability unknown: let the switcher decide
+    for (const InputAPIRecord &record : _inputAPIs) {
+        if (record.inputID != sourceID || !record.api)
+            continue;
+        BMDSwitcherInputAvailability availability = (BMDSwitcherInputAvailability)0;
+        if (FAILED(record.api->GetInputAvailability(&availability)))
+            return YES;
+        return ((uint32_t)availability & mask) != 0;
+    }
+    return NO;
 }
 
 - (void)setColorGenerator:(NSUInteger)index
@@ -2973,100 +3296,122 @@ static NSMapTable<NSString *, ATEMController *> *ATEMAddressClaims(void)
     }];
 }
 
+/// Returns nil when a label is acceptable, otherwise why not. ATEMs store labels as
+/// short ASCII strings: up to 20 characters long and 4 short.
+NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
+{
+    NSCharacterSet *printable = [NSCharacterSet characterSetWithRange:NSMakeRange(0x20, 0x5F)];
+    if (longName.length > kATEMLongLabelLimit)
+        return [NSString stringWithFormat:@"“%@” is %lu characters; long labels allow %lu.",
+                longName, (unsigned long)longName.length, (unsigned long)kATEMLongLabelLimit];
+    if (shortName.length > kATEMShortLabelLimit)
+        return [NSString stringWithFormat:@"“%@” is %lu characters; short labels allow %lu.",
+                shortName, (unsigned long)shortName.length, (unsigned long)kATEMShortLabelLimit];
+    for (NSString *value in @[longName ?: @"", shortName ?: @""])
+        if ([value rangeOfCharacterFromSet:printable.invertedSet].location != NSNotFound)
+            return [NSString stringWithFormat:@"“%@” has characters an ATEM label cannot store (use plain ASCII).", value];
+    return nil;
+}
+
 - (void)setLabelForInput:(int64_t)inputID longName:(NSString *)longName shortName:(NSString *)shortName
 {
-    NSString *requestedLongName = [longName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *requestedShortName = [shortName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    // An empty or nil name leaves that half of the label as it is, so a project or an
+    // operator can set only long names without overwriting someone else's short ones.
+    NSString *requestedLongName = [longName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *requestedShortName = [shortName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     [self enqueueCommand:^{
-        if (requestedLongName.length == 0 || requestedShortName.length == 0) {
-            self->_statusMessage = @"Long and short labels cannot be empty.";
-            [self publishStateLocked];
-            return;
-        }
-
-        NSString *appliedLongName = requestedLongName;
-        NSString *appliedShortName = requestedShortName;
-        BOOL found = NO;
-        BOOL succeeded = self->_demo;
-
-        if (!self->_demo) {
-            for (InputAPIRecord &record : self->_inputAPIs) {
-                if (record.inputID != inputID || !record.api)
-                    continue;
-                found = YES;
-                HRESULT longResult = record.api->SetLongName((__bridge CFStringRef)requestedLongName);
-                HRESULT shortResult = record.api->SetShortName((__bridge CFStringRef)requestedShortName);
-                succeeded = longResult == S_OK && shortResult == S_OK;
-
-                CFStringRef currentLongName = nullptr;
-                CFStringRef currentShortName = nullptr;
-                if (SUCCEEDED(record.api->GetLongName(&currentLongName))) {
-                    NSString *value = StringFromOwnedCFString(currentLongName);
-                    if (value.length)
-                        appliedLongName = value;
-                }
-                if (SUCCEEDED(record.api->GetShortName(&currentShortName))) {
-                    NSString *value = StringFromOwnedCFString(currentShortName);
-                    if (value.length)
-                        appliedShortName = value;
-                }
-                break;
-            }
-        } else {
-            for (ATEMLabelTargetState *target in self->_labelStates) {
-                if (target.inputID == inputID) {
-                    found = YES;
-                    break;
-                }
-            }
-        }
-
-        if (!found) {
-            self->_statusMessage = @"That switcher label endpoint is no longer available.";
-            [self publishStateLocked];
-            return;
-        }
-
-        NSMutableArray<ATEMLabelTargetState *> *labelTargets = [NSMutableArray arrayWithCapacity:self->_labelStates.count];
-        for (ATEMLabelTargetState *target in self->_labelStates) {
-            if (target.inputID == inputID) {
-                [labelTargets addObject:[ATEMLabelTargetState targetWithInputID:target.inputID
-                                                                       longName:appliedLongName
-                                                                      shortName:appliedShortName
-                                                                       typeName:target.typeName
-                                                                         output:target.isOutput]];
-            } else {
-                [labelTargets addObject:target];
-            }
-        }
-        self->_labelStates = [labelTargets copy];
-
-        NSMutableArray<ATEMInputState *> *inputs = [NSMutableArray arrayWithCapacity:self->_inputStates.count];
-        for (ATEMInputState *input in self->_inputStates) {
-            if (input.inputID == inputID) {
-                [inputs addObject:[[ATEMInputState alloc] initWithID:input.inputID
-                                                           longName:appliedLongName
-                                                          shortName:appliedShortName
-                                                   availabilityMask:input.availabilityMask]];
-            } else {
-                [inputs addObject:input];
-            }
-        }
-        self->_inputStates = [inputs copy];
-
-        NSMutableDictionary<NSNumber *, NSString *> *inputNames = [self->_inputNamesByID mutableCopy] ?: [NSMutableDictionary dictionary];
-        inputNames[@(inputID)] = appliedLongName;
-        self->_inputNamesByID = [inputNames copy];
-        for (AuxAPIRecord &record : self->_auxAPIs)
-            if (record.inputID == inputID)
-                record.name = appliedLongName;
-
-        self->_statusMessage = succeeded
-            ? [NSString stringWithFormat:@"Updated label to %@ / %@.", appliedLongName, appliedShortName]
-            : @"The switcher rejected one or both labels; current values were reloaded.";
+        [self applyLabelLockedForInput:inputID longName:requestedLongName shortName:requestedShortName];
         [self publishStateLocked];
         [self publishFeatureStatesLocked];
     }];
+}
+
+- (BOOL)applyLabelLockedForInput:(int64_t)inputID longName:(NSString *)requestedLongName shortName:(NSString *)requestedShortName
+{
+    if (requestedLongName.length == 0 && requestedShortName.length == 0) {
+        [self reportCommandFailureLocked:@"Enter a long or short label." operation:@"label"];
+        return NO;
+    }
+    NSString *invalid = ATEMLabelValidationError(requestedLongName, requestedShortName);
+    if (invalid) {
+        [self reportCommandFailureLocked:invalid operation:@"label"];
+        return NO;
+    }
+
+    BOOL found = NO;
+    BOOL longOK = YES;
+    BOOL shortOK = YES;
+    if (!_demo) {
+        for (InputAPIRecord &record : _inputAPIs) {
+            if (record.inputID != inputID || !record.api)
+                continue;
+            found = YES;
+            if (requestedLongName.length)
+                longOK = SUCCEEDED(record.api->SetLongName((__bridge CFStringRef)requestedLongName));
+            if (requestedShortName.length)
+                shortOK = SUCCEEDED(record.api->SetShortName((__bridge CFStringRef)requestedShortName));
+            break;
+        }
+    } else {
+        for (ATEMLabelTargetState *target in _labelStates)
+            if (target.inputID == inputID)
+                found = YES;
+    }
+    if (!found) {
+        [self reportCommandFailureLocked:[NSString stringWithFormat:@"This switcher has no endpoint with ID %lld.", inputID]
+                               operation:@"label"];
+        return NO;
+    }
+    if (!longOK || !shortOK) {
+        NSString *which = !longOK && !shortOK ? @"both labels" : (!longOK ? @"the long label" : @"the short label");
+        [self reportCommandFailureLocked:[NSString stringWithFormat:@"The switcher refused %@ for ID %lld.", which, inputID]
+                               operation:@"label"];
+    }
+
+    // Show what was accepted straight away. The switcher's input callback confirms it
+    // (and corrects it, if it truncated anything) moments later via a full rebuild;
+    // reading back right after Set would only return the old name.
+    NSString *appliedLong = longOK && requestedLongName.length ? requestedLongName : nil;
+    NSString *appliedShort = shortOK && requestedShortName.length ? requestedShortName : nil;
+    if (!appliedLong && !appliedShort)
+        return NO;
+
+    NSMutableArray<ATEMLabelTargetState *> *labelTargets = [NSMutableArray arrayWithCapacity:_labelStates.count];
+    for (ATEMLabelTargetState *target in _labelStates) {
+        [labelTargets addObject:target.inputID != inputID ? target
+            : [ATEMLabelTargetState targetWithInputID:target.inputID
+                                             longName:appliedLong ?: target.longName
+                                            shortName:appliedShort ?: target.shortName
+                                             typeName:target.typeName
+                                               output:target.isOutput]];
+    }
+    _labelStates = [labelTargets copy];
+
+    NSMutableArray<ATEMInputState *> *inputs = [NSMutableArray arrayWithCapacity:_inputStates.count];
+    for (ATEMInputState *input in _inputStates) {
+        [inputs addObject:input.inputID != inputID ? input
+            : [[ATEMInputState alloc] initWithID:input.inputID
+                                        longName:appliedLong ?: input.longName
+                                       shortName:appliedShort ?: input.shortName
+                                availabilityMask:input.availabilityMask]];
+    }
+    _inputStates = [inputs copy];
+
+    if (appliedLong) {
+        NSMutableDictionary<NSNumber *, NSString *> *inputNames = [_inputNamesByID mutableCopy] ?: [NSMutableDictionary dictionary];
+        inputNames[@(inputID)] = appliedLong;
+        _inputNamesByID = [inputNames copy];
+        for (AuxAPIRecord &record : _auxAPIs)
+            if (record.inputID == inputID)
+                record.name = appliedLong;
+        for (ColorGeneratorAPIRecord &record : _colorGeneratorAPIs)
+            if (record.inputID == inputID)
+                record.name = appliedLong;
+    }
+    if (longOK && shortOK)
+        _statusMessage = [NSString stringWithFormat:@"Label sent: %@%@%@.",
+                          appliedLong ?: @"", appliedLong && appliedShort ? @" / " : @"", appliedShort ?: @""];
+    return longOK && shortOK;
 }
 
 - (void)setMultiview:(NSUInteger)index layout:(ATEMMultiviewLayout)layout

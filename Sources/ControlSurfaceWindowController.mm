@@ -348,6 +348,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 @property(nonatomic, strong) ATEMState *state;
 
 @property(nonatomic, strong) NSSegmentedControl *sessionSelector;
+@property(nonatomic, strong) NSSegmentedControl *mixEffectSelector;
 @property(nonatomic, strong) NSTextField *productLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
 @property(nonatomic, strong) NSView *statusDot;
@@ -418,6 +419,44 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 @property(nonatomic, strong) NSMutableArray<NSControl *> *requiresConnection;
 @end
 
+
+static const NSInteger kUnlistedSourceItemTag = -7001;
+
+/// Selects the menu item for sourceID. When the menu has none (a source this menu
+/// was not built with), shows it as an explicit extra item instead of leaving the
+/// previous selection up, which would show the wrong source.
+static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATEMInputState *> *inputs)
+{
+    if (!popup)
+        return;
+    NSMenuItem *unlisted = [popup.menu itemWithTag:kUnlistedSourceItemTag];
+    for (NSMenuItem *item in popup.itemArray) {
+        if (item.tag != kUnlistedSourceItemTag && item.representedObject &&
+            [item.representedObject longLongValue] == sourceID) {
+            if (unlisted)
+                [popup.menu removeItem:unlisted];
+            [popup selectItem:item];
+            return;
+        }
+    }
+    if (sourceID < 0)
+        return;
+    NSString *name = nil;
+    for (ATEMInputState *input in inputs)
+        if (input.inputID == sourceID)
+            name = input.longName;
+    NSString *title = name.length ? [NSString stringWithFormat:@"%@ (not selectable here)", name]
+                                  : [NSString stringWithFormat:@"Other source (ID %lld)", sourceID];
+    if (!unlisted) {
+        unlisted = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        unlisted.tag = kUnlistedSourceItemTag;
+        unlisted.enabled = NO;
+        [popup.menu addItem:unlisted];
+    }
+    unlisted.title = title;
+    unlisted.representedObject = @(sourceID);
+    [popup selectItem:unlisted];
+}
 
 @implementation ControlSurfaceWindowController
 
@@ -979,7 +1018,25 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 - (NSView *)buildBusesCard
 {
     NSStackView *content = nil;
-    ATEMCardView *card = [self cardWithTitle:@"M/E 1 — Program / Preview" accentColor:ThemeCyan() content:&content];
+    ATEMCardView *card = [self cardWithTitle:@"Program / Preview" accentColor:ThemeCyan() content:&content];
+    // Shown only on switchers with more than one M/E (Constellation 2/4 M/E). Program,
+    // Preview, transitions, the T-bar and upstream keys all follow the selected M/E.
+    self.mixEffectSelector = [NSSegmentedControl segmentedControlWithLabels:@[@"M/E 1"]
+                                                                trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                      target:self
+                                                                      action:@selector(mixEffectChanged:)];
+    self.mixEffectSelector.translatesAutoresizingMaskIntoConstraints = NO;
+    self.mixEffectSelector.segmentStyle = NSSegmentStyleCapsule;
+    self.mixEffectSelector.selectedSegmentBezelColor = ThemeCyan();
+    self.mixEffectSelector.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    self.mixEffectSelector.accessibilityLabel = @"Active M/E";
+    self.mixEffectSelector.refusesFirstResponder = YES;
+    self.mixEffectSelector.hidden = YES;
+    [card addSubview:self.mixEffectSelector];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.mixEffectSelector.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.mixEffectSelector.topAnchor constraintEqualToAnchor:card.topAnchor constant:7],
+    ]];
     self.programScroll = [self busScrollWithStack:&_programStack];
     self.previewScroll = [self busScrollWithStack:&_previewStack];
     NSView *program = [self busRowWithName:@"PROGRAM" scroll:self.programScroll color:ThemeProgram()];
@@ -1787,6 +1844,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
     self.connectButton.active = state.isConnected;
     self.demoButton.active = state.isDemo;
     self.addressField.enabled = !state.isConnected && !state.isConnecting && !state.isReconnecting;
+    [self updateMixEffectSelector:state];
 
     NSArray<ATEMInputState *> *busInputs = [self inputs:state.inputs matchingAvailability:state.mixEffectInputAvailabilityMask];
     NSString *signature = [self signatureForInputs:busInputs];
@@ -1848,13 +1906,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
     for (ATEMAuxState *aux in state.auxOutputs) {
         if (aux.index >= self.auxPopups.count)
             continue;
-        NSPopUpButton *popup = self.auxPopups[aux.index];
-        for (NSMenuItem *item in popup.itemArray) {
-            if ([item.representedObject longLongValue] == aux.sourceID) {
-                [popup selectItem:item];
-                break;
-            }
-        }
+        SelectSourceItem(self.auxPopups[aux.index], aux.sourceID, state.inputs);
     }
     for (ATEMMultiviewState *multiview in state.multiviews) {
         NSPopUpButton *popup = self.multiviewLayoutPopups[@(multiview.index)];
@@ -1918,12 +1970,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
         for (ATEMMultiviewWindowState *window in multiview.windows) {
             NSNumber *key = @(MultiviewControlTag(multiview.index, window.index));
             NSPopUpButton *sourcePopup = self.multiviewSourcePopups[key];
-            for (NSMenuItem *item in sourcePopup.itemArray) {
-                if ([item.representedObject longLongValue] == window.sourceID) {
-                    [sourcePopup selectItem:item];
-                    break;
-                }
-            }
+            SelectSourceItem(sourcePopup, window.sourceID, state.inputs);
             sourcePopup.enabled = state.isConnected && window.canRouteInput;
             sourcePopup.toolTip = window.canRouteInput
                 ? @"Select the source shown in this multiview window."
@@ -1991,6 +2038,30 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
         if (wanted)
             [self.controllers[index] connectToAddress:address];
     }
+}
+
+- (void)updateMixEffectSelector:(ATEMState *)state
+{
+    NSUInteger count = state.mixEffectCount;
+    self.mixEffectSelector.hidden = count <= 1;
+    if (count <= 1)
+        return;
+    if ((NSUInteger)self.mixEffectSelector.segmentCount != count) {
+        self.mixEffectSelector.segmentCount = (NSInteger)count;
+        for (NSUInteger index = 0; index < count; ++index) {
+            [self.mixEffectSelector setLabel:[NSString stringWithFormat:@"M/E %lu", (unsigned long)index + 1]
+                                  forSegment:(NSInteger)index];
+            [self.mixEffectSelector setWidth:58 forSegment:(NSInteger)index];
+        }
+    }
+    self.mixEffectSelector.selectedSegment = (NSInteger)state.activeMixEffectIndex;
+    self.mixEffectSelector.enabled = state.isConnected;
+}
+
+- (void)mixEffectChanged:(NSSegmentedControl *)sender
+{
+    if (sender.selectedSegment >= 0)
+        [self.activeController selectMixEffectBlock:(NSUInteger)sender.selectedSegment];
 }
 
 - (void)demoPressed:(id)sender
