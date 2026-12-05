@@ -13,8 +13,13 @@ Version 0.4 expands the compact live switcher console with dedicated Fairlight A
 - An original AC launcher icon and matching ATEM CNTRL header wordmark
 - Capability-driven input lists and names
 - Dedicated Input & Output Labels window for editing switcher-stored long and short names, including AUX and multiview outputs
-- Program and Preview source selection for the first M/E
-- CUT, AUTO, Fade to Black, and a continuous T-bar
+- Program and Preview source selection on every M/E, with an M/E selector on multi-M/E models such as the 4 M/E Constellation
+- CUT, AUTO, Fade to Black, and a T-bar that must return to an end before it moves again
+- Automatic reconnect with backoff (1, 2, 4, then every 8 s) after a dropped link, and auto-connect at launch to the last switcher you connected to
+- Commands pressed while connecting or reconnecting are dropped rather than replayed on air
+- One connection per switcher: a second session aimed at the same IP is refused
+- Failed switcher commands are reported in the status line instead of being ignored
+- Project setup files (`atem-setup/1`): one file sets the video standard, input and output names, multiview layouts and aux routes, and reads every item back. See [docs/SETUP_FILE.md](docs/SETUP_FILE.md). **File > Apply Setup File…** (`⌘O`)
 - MIX, DIP, WIPE, DVE, and STINGER next-transition selection
 - Transition rate and Background/Key transition selection, with the rate field and stepper protected from being overwritten by the state poll while you edit them
 - Switcher video standard selection with separate Format and Frame Rate menus, offering every standard the installed SDK defines — 23.98, 24, 25, 29.97, 30, 50, 59.94, 60 and beyond, at each resolution the switcher reports — filtered by the switcher's own `DoesSupportVideoMode` answers and confirmed before it is applied
@@ -96,7 +101,7 @@ These ATEM Software Control areas are not implemented yet:
 - Full Fairlight EQ/dynamics/effects editors and legacy non-Fairlight mixer fallback
 - HyperDeck storage-media management, callbacks, and detailed transient-error reporting
 - Camera lens, exposure, detail, and tally controls outside the color-correction category
-- Additional M/E banks beyond M/E 1
+- Keyers and transitions on M/E banks other than the selected one are controlled only while that M/E is selected
 - Bonjour device picker; connection is currently by IP or host name
 
 Those areas can be added as capability-driven windows on top of the existing asynchronous controller and isolated-helper pattern.

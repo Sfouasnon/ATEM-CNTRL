@@ -16,6 +16,14 @@
 
 `ATEMController` is the only component allowed to hold or call Blackmagic COM-style interfaces. The app owns two instances. Each instance creates its own discovery object, switcher interface graph, polling timer, and serial dispatch queue. Connection, enumeration, commands, callback refreshes, and teardown never cross between sessions.
 
+Connection lifetime is owned by the controller, not the UI. `connectToAddress:` records the address the operator wants; a lost link (the SDK's disconnect callback, or 12 failed health reads in 3 s) schedules reconnects at 1, 2, 4 and then every 8 s until `disconnect` or `shutdown`. Every connect, disconnect and demo switch increments a session epoch, and every command captures the epoch when it is pressed: a command whose epoch is stale, or that arrives while a connect is in progress, is dropped and reported rather than sent to whichever switcher answers next. A process-wide address claim lets only one controller hold each IP, so the camera helper's separate connection is the only second slot ATEM CNTRL ever uses.
+
+All SDK calls that change the switcher check their `HRESULT`. Failures post `ATEMCommandDidFailNotification` and surface in the status line. Multi-M/E switchers expose every `IBMDSwitcherMixEffectBlock`; the controller attaches callbacks to the selected M/E only and rebuilds availability masks when the selection changes.
+
+`applySetup:completion:` applies an `atem-setup/1` file (docs/SETUP_FILE.md) in stages on the controller queue: video standard first (and wait for the switcher to report it), then labels, multiviews and aux routes, then read back every item every 500 ms up to six times. The report marks each item Unchanged, Confirmed, Unconfirmed, Rejected or Skipped. Nexus calls the same method.
+
+Nexus copies `Sources/` unchanged and compiles it with `-DATEM_CNTRL_EMBEDDED=1`, which leaves window titles and branding to Nexus and auto-connects only session 0 of each tab.
+
 Each controller constructs `ATEMState` snapshots containing value objects for inputs, keyers, AUX outputs, and multiviews, plus separate `ATEMAudioState` and `ATEMHyperDeckState` snapshots. They cross to the main queue and stay cached while the Switcher Console, Audio, and HyperDeck windows render their selected target. Feature snapshots use notifications rather than replacing the console’s single `stateHandler`. UI code never dereferences an SDK object, and switching the visible target does not alter either connection.
 
 Fairlight callbacks copy their level and peak arrays immediately, enqueue them onto that controller’s queue, and publish at a bounded 10 Hz UI cadence. The SDK provides dBFS levels—not PCM—so the rolling waveform view is a history plot of those official values. Every source is identified by the pair `(audioInputId, sourceId)` because source IDs are scoped to an input.
