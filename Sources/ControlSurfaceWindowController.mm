@@ -352,6 +352,7 @@ static NSUInteger MultiviewWindowFromTag(NSInteger tag)
 
 @property(nonatomic, strong) NSSegmentedControl *sessionSelector;
 @property(nonatomic, strong) NSSegmentedControl *mixEffectSelector;
+@property(nonatomic, strong) ATEMControlButton *applySetupButton;
 @property(nonatomic, strong) NSTextField *productLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
 @property(nonatomic, strong) NSView *statusDot;
@@ -1167,6 +1168,17 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
     self.videoApplyButton.fillsWhenActive = NO;
     [row addArrangedSubview:self.videoApplyButton];
     [self.videoApplyButton.widthAnchor constraintEqualToConstant:130].active = YES;
+
+    // Applies a whole project's share for this ATEM: standard, labels, multiviews, auxes.
+    self.applySetupButton = [[ATEMControlButton alloc] initWithTitle:@"APPLY SETUP FILE…"
+                                                              target:self
+                                                              action:@selector(applySetupPressed:)];
+    self.applySetupButton.activeColor = ThemeViolet();
+    self.applySetupButton.fillsWhenActive = NO;
+    self.applySetupButton.toolTip = @"Open an atem-setup/1 file and apply its video standard, labels, multiviews and aux routes to this ATEM.";
+    [row addArrangedSubview:self.applySetupButton];
+    [self.applySetupButton.widthAnchor constraintEqualToConstant:150].active = YES;
+    [self.requiresConnection addObject:self.applySetupButton];
 
     NSView *spacer = [[NSView alloc] initWithFrame:NSZeroRect];
     [spacer setContentHuggingPriority:NSLayoutPriorityDefaultLow - 1
@@ -2047,6 +2059,93 @@ static void SelectSourceItem(NSPopUpButton *popup, int64_t sourceID, NSArray<ATE
         if (wanted)
             [self.controllers[index] connectToAddress:address];
     }
+}
+
+/// The window this console's views are actually in. In Nexus the content view is
+/// hosted in Nexus's own window, not the one this controller created.
+- (NSWindow *)hostWindow
+{
+    return self.sessionSelector.window ?: self.window;
+}
+
+- (void)applySetupPressed:(id)sender
+{
+    (void)sender;
+    [self presentApplySetupPanel];
+}
+
+- (void)presentApplySetupPanel
+{
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowedFileTypes = @[@"json"];
+    panel.message = @"Choose an ATEM setup file (atem-setup/1) to apply to this switcher.";
+    panel.prompt = @"Review";
+    __weak ControlSurfaceWindowController *weakSelf = self;
+    [panel beginSheetModalForWindow:[self hostWindow] completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && panel.URL)
+            dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reviewSetupAtURL:panel.URL]; });
+    }];
+}
+
+- (void)reviewSetupAtURL:(NSURL *)url
+{
+    NSArray<NSString *> *problems = nil;
+    ATEMSetup *setup = [ATEMSetup setupWithJSONData:[NSData dataWithContentsOfURL:url] problems:&problems];
+    if (!setup) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:@"“%@” can't be applied.", url.lastPathComponent];
+        alert.informativeText = [problems componentsJoinedByString:@"\n"];
+        [alert beginSheetModalForWindow:[self hostWindow] completionHandler:nil];
+        return;
+    }
+    ATEMState *state = self.state;
+    NSMutableArray<NSString *> *changes = [NSMutableArray array];
+    if (setup.videoMode.length)
+        [changes addObject:[NSString stringWithFormat:@"Video standard %@ (if different, every output re-syncs; not for use on air)", setup.videoMode]];
+    if (setup.labels.count)
+        [changes addObject:[NSString stringWithFormat:@"%lu labels", (unsigned long)setup.labels.count]];
+    if (setup.multiviews.count)
+        [changes addObject:[NSString stringWithFormat:@"%lu multiview settings", (unsigned long)setup.multiviews.count]];
+    if (setup.auxRoutes.count)
+        [changes addObject:[NSString stringWithFormat:@"%lu aux routes", (unsigned long)setup.auxRoutes.count]];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = setup.videoMode.length ? NSAlertStyleCritical : NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithFormat:@"Apply “%@” to %@?", setup.name,
+                         state.productName.length ? state.productName : @"this switcher"];
+    NSString *addressNote = setup.address.length && ![setup.address isEqualToString:self.activeController.currentAddress]
+        ? [NSString stringWithFormat:@"\n\nThis file was written for %@; this switcher is %@.", setup.address, self.activeController.currentAddress]
+        : @"";
+    alert.informativeText = [NSString stringWithFormat:@"• %@%@", [changes componentsJoinedByString:@"\n• "], addressNote];
+    NSButton *apply = [alert addButtonWithTitle:@"Apply"];
+    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
+    apply.keyEquivalent = @"";
+    cancel.keyEquivalent = @"\r";
+    __weak ControlSurfaceWindowController *weakSelf = self;
+    [alert beginSheetModalForWindow:[self hostWindow] completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn)
+            return;
+        [weakSelf.activeController applySetup:setup completion:^(ATEMSetupReport *report) {
+            [weakSelf showSetupReport:report];
+        }];
+    }];
+}
+
+- (void)showSetupReport:(ATEMSetupReport *)report
+{
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = report.succeeded ? NSAlertStyleInformational : NSAlertStyleWarning;
+    alert.messageText = [NSString stringWithFormat:@"“%@”: %@", report.setupName, report.summary];
+    alert.informativeText = report.succeeded ? @"Everything was read back from the switcher."
+                                             : @"Some items need attention; see the list.";
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 620, 260)];
+    scroll.hasVerticalScroller = YES;
+    NSTextView *text = [[NSTextView alloc] initWithFrame:scroll.bounds];
+    text.editable = NO;
+    text.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    text.string = report.detailText;
+    scroll.documentView = text;
+    alert.accessoryView = scroll;
+    [alert beginSheetModalForWindow:[self hostWindow] completionHandler:nil];
 }
 
 - (void)updateMixEffectSelector:(ATEMState *)state

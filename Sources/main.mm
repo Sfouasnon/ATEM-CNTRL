@@ -44,6 +44,15 @@
     applicationItem.submenu = applicationMenu;
     [mainMenu addItem:applicationItem];
 
+    NSMenuItem *fileItem = [[NSMenuItem alloc] initWithTitle:@"File" action:nil keyEquivalent:@""];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *applySetup = [fileMenu addItemWithTitle:@"Apply Setup File\u2026"
+                                                 action:@selector(applySetupFile:)
+                                          keyEquivalent:@"o"];
+    applySetup.target = self;
+    fileItem.submenu = fileMenu;
+    [mainMenu addItem:fileItem];
+
     NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"Edit" action:nil keyEquivalent:@""];
     NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
     [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
@@ -193,6 +202,13 @@
     [controller showWindow:self];
     [controller.window makeKeyAndOrderFront:self];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)applySetupFile:(id)sender
+{
+    (void)sender;
+    [self showWindowController:self.windowController];
+    [self.windowController presentApplySetupPanel];
 }
 
 - (void)showSwitcherConsole:(id)sender

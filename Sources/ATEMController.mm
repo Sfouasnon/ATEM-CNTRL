@@ -1251,6 +1251,273 @@ static NSString *ConnectionFailureMessage(BMDSwitcherConnectToFailure failure)
 }
 
 
+// MARK: - Project setup (atem-setup/1)
+
+@interface ATEMSetupLabel ()
+@property(nonatomic, readwrite) int64_t endpointID;
+@property(nonatomic, copy, readwrite, nullable) NSString *longName;
+@property(nonatomic, copy, readwrite, nullable) NSString *shortName;
+@end
+@implementation ATEMSetupLabel
+@end
+
+@interface ATEMSetupMultiviewWindow ()
+@property(nonatomic, readwrite) NSUInteger window;
+@property(nonatomic, readwrite) int64_t sourceID;
+@end
+@implementation ATEMSetupMultiviewWindow
+@end
+
+@interface ATEMSetupMultiview ()
+@property(nonatomic, readwrite) NSUInteger number;
+@property(nonatomic, strong, readwrite, nullable) NSNumber *layout;
+@property(nonatomic, strong, readwrite, nullable) NSNumber *labelsVisible;
+@property(nonatomic, strong, readwrite, nullable) NSNumber *bordersVisible;
+@property(nonatomic, copy, readwrite) NSArray<ATEMSetupMultiviewWindow *> *windows;
+@end
+@implementation ATEMSetupMultiview
+@end
+
+@interface ATEMSetupAuxRoute ()
+@property(nonatomic, readwrite) int64_t auxOutputID;
+@property(nonatomic, readwrite) int64_t sourceID;
+@end
+@implementation ATEMSetupAuxRoute
+@end
+
+@interface ATEMSetup ()
+@property(nonatomic, copy, readwrite) NSString *name;
+@property(nonatomic, copy, readwrite, nullable) NSString *address;
+@property(nonatomic, copy, readwrite, nullable) NSString *videoMode;
+@property(nonatomic, copy, readwrite) NSArray<ATEMSetupLabel *> *labels;
+@property(nonatomic, copy, readwrite) NSArray<ATEMSetupMultiview *> *multiviews;
+@property(nonatomic, copy, readwrite) NSArray<ATEMSetupAuxRoute *> *auxRoutes;
+@end
+
+static BOOL SetupInteger(id value, int64_t *result)
+{
+    if (![value isKindOfClass:NSNumber.class] || strcmp([value objCType], @encode(BOOL)) == 0)
+        return NO;
+    double number = [value doubleValue];
+    if (number != std::floor(number))
+        return NO;
+    *result = (int64_t)number;
+    return YES;
+}
+
+static BOOL SetupBool(id value)
+{
+    return [value isKindOfClass:NSNumber.class];
+}
+
+static NSNumber *SetupLayout(id value)
+{
+    if ([value isKindOfClass:NSString.class]) {
+        NSDictionary<NSString *, NSNumber *> *names = @{
+            @"programtop": @(ATEMMultiviewLayoutProgramTop),
+            @"programbottom": @(ATEMMultiviewLayoutProgramBottom),
+            @"programleft": @(ATEMMultiviewLayoutProgramLeft),
+            @"programright": @(ATEMMultiviewLayoutProgramRight),
+        };
+        return names[[value lowercaseString]];
+    }
+    int64_t raw = 0;
+    if (SetupInteger(value, &raw) && raw >= 0 && raw <= 15)
+        return @((uint32_t)raw);
+    return nil;
+}
+
+@implementation ATEMSetup
+
++ (instancetype)setupWithJSONData:(NSData *)data problems:(NSArray<NSString *> **)problemsOut
+{
+    NSMutableArray<NSString *> *problems = [NSMutableArray array];
+    NSError *jsonError = nil;
+    id root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError] : nil;
+    if (![root isKindOfClass:NSDictionary.class]) {
+        [problems addObject:[NSString stringWithFormat:@"Not a JSON object%@.",
+                             jsonError ? [@": " stringByAppendingString:jsonError.localizedDescription] : @""]];
+        if (problemsOut) *problemsOut = problems;
+        return nil;
+    }
+    NSDictionary *document = root;
+    if (![document[@"schema"] isEqual:@"atem-setup/1"])
+        [problems addObject:@"\"schema\" must be \"atem-setup/1\"."];
+
+    ATEMSetup *setup = [[ATEMSetup alloc] init];
+    setup.name = [document[@"name"] isKindOfClass:NSString.class] ? document[@"name"] : @"Untitled setup";
+    if ([document[@"address"] isKindOfClass:NSString.class])
+        setup.address = document[@"address"];
+    id mode = document[@"videoMode"];
+    if ([mode isKindOfClass:NSString.class])
+        setup.videoMode = mode;
+    else if ([mode isKindOfClass:NSNumber.class])
+        setup.videoMode = [mode stringValue];
+    else if (mode && mode != NSNull.null)
+        [problems addObject:@"\"videoMode\" must be a name such as \"2160p23.98\" or a raw mode number."];
+
+    NSMutableArray<ATEMSetupLabel *> *labels = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *labelIDs = [NSMutableSet set];
+    for (id entry in [document[@"labels"] isKindOfClass:NSArray.class] ? document[@"labels"] : @[]) {
+        int64_t endpointID = 0;
+        if (![entry isKindOfClass:NSDictionary.class] || !SetupInteger(entry[@"id"], &endpointID)) {
+            [problems addObject:@"Every label needs a numeric \"id\" (the SDK input or output ID)."];
+            continue;
+        }
+        ATEMSetupLabel *label = [[ATEMSetupLabel alloc] init];
+        label.endpointID = endpointID;
+        label.longName = [entry[@"long"] isKindOfClass:NSString.class] ? entry[@"long"] : nil;
+        label.shortName = [entry[@"short"] isKindOfClass:NSString.class] ? entry[@"short"] : nil;
+        if (label.longName.length == 0 && label.shortName.length == 0)
+            [problems addObject:[NSString stringWithFormat:@"Label %lld has neither \"long\" nor \"short\".", endpointID]];
+        NSString *invalid = ATEMLabelValidationError(label.longName, label.shortName);
+        if (invalid)
+            [problems addObject:[NSString stringWithFormat:@"Label %lld: %@", endpointID, invalid]];
+        if ([labelIDs containsObject:@(endpointID)])
+            [problems addObject:[NSString stringWithFormat:@"Label %lld appears twice.", endpointID]];
+        [labelIDs addObject:@(endpointID)];
+        [labels addObject:label];
+    }
+    setup.labels = labels;
+
+    NSMutableArray<ATEMSetupMultiview *> *multiviews = [NSMutableArray array];
+    for (id entry in [document[@"multiviews"] isKindOfClass:NSArray.class] ? document[@"multiviews"] : @[]) {
+        int64_t number = 0;
+        if (![entry isKindOfClass:NSDictionary.class] || !SetupInteger(entry[@"multiview"], &number) || number < 1) {
+            [problems addObject:@"Every multiview entry needs \"multiview\": 1, 2, …"];
+            continue;
+        }
+        ATEMSetupMultiview *multiview = [[ATEMSetupMultiview alloc] init];
+        multiview.number = (NSUInteger)number;
+        if (entry[@"layout"]) {
+            multiview.layout = SetupLayout(entry[@"layout"]);
+            if (!multiview.layout)
+                [problems addObject:[NSString stringWithFormat:@"Multiview %lld: unknown layout %@ (use programTop/Bottom/Left/Right or a 0–15 quadrant mask).",
+                                     number, entry[@"layout"]]];
+        }
+        if (entry[@"labels"]) {
+            if (SetupBool(entry[@"labels"])) multiview.labelsVisible = @([entry[@"labels"] boolValue]);
+            else [problems addObject:[NSString stringWithFormat:@"Multiview %lld: \"labels\" must be true or false.", number]];
+        }
+        if (entry[@"borders"]) {
+            if (SetupBool(entry[@"borders"])) multiview.bordersVisible = @([entry[@"borders"] boolValue]);
+            else [problems addObject:[NSString stringWithFormat:@"Multiview %lld: \"borders\" must be true or false.", number]];
+        }
+        NSMutableArray<ATEMSetupMultiviewWindow *> *windows = [NSMutableArray array];
+        for (id windowEntry in [entry[@"windows"] isKindOfClass:NSArray.class] ? entry[@"windows"] : @[]) {
+            int64_t windowIndex = 0, source = 0;
+            if (![windowEntry isKindOfClass:NSDictionary.class] || !SetupInteger(windowEntry[@"window"], &windowIndex) ||
+                windowIndex < 0 || windowIndex > 15 || !SetupInteger(windowEntry[@"source"], &source)) {
+                [problems addObject:[NSString stringWithFormat:@"Multiview %lld: each window needs \"window\" (0–15) and \"source\".", number]];
+                continue;
+            }
+            ATEMSetupMultiviewWindow *window = [[ATEMSetupMultiviewWindow alloc] init];
+            window.window = (NSUInteger)windowIndex;
+            window.sourceID = source;
+            [windows addObject:window];
+        }
+        multiview.windows = windows;
+        [multiviews addObject:multiview];
+    }
+    setup.multiviews = multiviews;
+
+    NSMutableArray<ATEMSetupAuxRoute *> *auxRoutes = [NSMutableArray array];
+    for (id entry in [document[@"auxes"] isKindOfClass:NSArray.class] ? document[@"auxes"] : @[]) {
+        int64_t aux = 0, auxID = 0, source = 0;
+        BOOL hasNumber = [entry isKindOfClass:NSDictionary.class] && SetupInteger(entry[@"aux"], &aux) && aux >= 1;
+        BOOL hasID = [entry isKindOfClass:NSDictionary.class] && SetupInteger(entry[@"id"], &auxID);
+        if ((!hasNumber && !hasID) || !SetupInteger(entry[@"source"], &source)) {
+            [problems addObject:@"Every aux entry needs \"aux\" (1, 2, …) or \"id\" (8001, …), and \"source\"."];
+            continue;
+        }
+        ATEMSetupAuxRoute *route = [[ATEMSetupAuxRoute alloc] init];
+        route.auxOutputID = hasID ? auxID : 8000 + aux;
+        route.sourceID = source;
+        [auxRoutes addObject:route];
+    }
+    setup.auxRoutes = auxRoutes;
+
+    if (setup.labels.count == 0 && setup.multiviews.count == 0 && setup.auxRoutes.count == 0 && setup.videoMode.length == 0)
+        [problems addObject:@"The setup has nothing to apply."];
+    if (problemsOut)
+        *problemsOut = problems;
+    return problems.count ? nil : setup;
+}
+
+@end
+
+@interface ATEMSetupItemResult ()
+@property(nonatomic, copy, readwrite) NSString *kind;
+@property(nonatomic, copy, readwrite) NSString *target;
+@property(nonatomic, readwrite) ATEMSetupItemStatus status;
+@property(nonatomic, copy, readwrite) NSString *detail;
+@property(nonatomic, copy) BOOL (^verify)(void);
+@end
+@implementation ATEMSetupItemResult
+@end
+
+@interface ATEMSetupReport ()
+@property(nonatomic, copy, readwrite) NSString *setupName;
+@property(nonatomic, copy, readwrite) NSArray<ATEMSetupItemResult *> *items;
+@end
+
+@implementation ATEMSetupReport
+
+- (BOOL)succeeded
+{
+    for (ATEMSetupItemResult *item in self.items)
+        if (item.status != ATEMSetupItemStatusUnchanged && item.status != ATEMSetupItemStatusConfirmed)
+            return NO;
+    return YES;
+}
+
+- (NSString *)summary
+{
+    NSUInteger counts[5] = {0, 0, 0, 0, 0};
+    for (ATEMSetupItemResult *item in self.items)
+        counts[item.status]++;
+    NSArray<NSString *> *names = @[@"unchanged", @"confirmed", @"not confirmed", @"rejected", @"skipped"];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSUInteger status : {1UL, 0UL, 2UL, 3UL, 4UL})
+        if (counts[status])
+            [parts addObject:[NSString stringWithFormat:@"%lu %@", (unsigned long)counts[status], names[status]]];
+    return parts.count ? [parts componentsJoinedByString:@", "] : @"nothing to do";
+}
+
+- (NSString *)detailText
+{
+    NSArray<NSString *> *names = @[@"unchanged", @"confirmed", @"NOT CONFIRMED", @"REJECTED", @"skipped"];
+    NSMutableString *text = [NSMutableString stringWithFormat:@"%@: %@\n", self.setupName, self.summary];
+    for (ATEMSetupItemResult *item in self.items)
+        [text appendFormat:@"%-14s %-24s %-13s %@\n", item.kind.UTF8String, item.target.UTF8String,
+                           names[item.status].UTF8String, item.detail];
+    return text;
+}
+
+@end
+
+/// The state of one applySetup: run while it works through its stages.
+@interface ATEMSetupRun : NSObject
+@property(nonatomic, strong) ATEMSetup *setup;
+@property(nonatomic, copy) void (^completion)(ATEMSetupReport *report);
+@property(nonatomic, strong) NSMutableArray<ATEMSetupItemResult *> *items;
+@property(nonatomic) uint64_t epoch;
+@end
+@implementation ATEMSetupRun
+@end
+
+static ATEMSetupItemResult *SetupItem(ATEMSetupRun *run, NSString *kind, NSString *target)
+{
+    ATEMSetupItemResult *item = [[ATEMSetupItemResult alloc] init];
+    item.kind = kind;
+    item.target = target;
+    item.status = ATEMSetupItemStatusSkipped;
+    item.detail = @"";
+    [run.items addObject:item];
+    return item;
+}
+
+
 @implementation ATEMController
 
 - (instancetype)init
@@ -3431,18 +3698,26 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
 - (void)setMultiview:(NSUInteger)index layout:(ATEMMultiviewLayout)layout
 {
     [self enqueueCommand:^{
-        if (self->_demo && index < self->_demoMultiviews.size())
-            self->_demoMultiviews[index].layout = layout;
-        else if (index < self->_multiviewAPIs.size()) {
-            HRESULT result = self->_multiviewAPIs[index]->SetLayout((BMDSwitcherMultiViewLayout)layout);
-            if (result == S_OK) {
-                if (self->_pendingMultiviews.size() <= index)
-                    self->_pendingMultiviews.resize(index + 1);
-                MarkPendingValue(self->_pendingMultiviews[index].layout, layout);
-            }
-        }
+        [self setMultiviewLocked:index layout:layout];
         [self publishStateLocked];
     }];
+}
+
+- (BOOL)setMultiviewLocked:(NSUInteger)index layout:(ATEMMultiviewLayout)layout
+{
+    BOOL ok = YES;
+    if (_demo && index < _demoMultiviews.size())
+        _demoMultiviews[index].layout = layout;
+    else if (index < _multiviewAPIs.size()) {
+        HRESULT result = _multiviewAPIs[index]->SetLayout((BMDSwitcherMultiViewLayout)layout);
+        ok = [self checkResultLocked:result operation:@"the multiview layout"];
+        if (result == S_OK) {
+            if (_pendingMultiviews.size() <= index)
+                _pendingMultiviews.resize(index + 1);
+            MarkPendingValue(_pendingMultiviews[index].layout, layout);
+        }
+    }
+    return ok;
 }
 
 - (void)setMultiview:(NSUInteger)index programPreviewSwapped:(BOOL)swapped
@@ -3483,25 +3758,36 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window source:(int64_t)sourceID
 {
     [self enqueueCommand:^{
-        if (self->_demo && index < self->_demoMultiviews.size() && window < self->_demoMultiviews[index].sources.size())
-            self->_demoMultiviews[index].sources[window] = sourceID;
-        else if (index < self->_multiviewAPIs.size()) {
-            BOOL supportsQuadrantLayout = index < self->_lastKnownMultiviews.count
-                ? self->_lastKnownMultiviews[index].supportsQuadrantLayout : NO;
-            if (!CanRouteMultiviewWindow(supportsQuadrantLayout, window)) {
-                [self publishStateLocked];
-                return;
-            }
-            HRESULT result = self->_multiviewAPIs[index]->SetWindowInput((uint32_t)window, sourceID);
-            if (result == S_OK) {
-                if (self->_pendingMultiviews.size() <= index)
-                    self->_pendingMultiviews.resize(index + 1);
-                EnsurePendingMultiviewWindowCount(self->_pendingMultiviews[index], window + 1);
-                MarkPendingValue(self->_pendingMultiviews[index].sources[window], sourceID);
-            }
-        }
+        [self setMultiviewLocked:index window:window source:sourceID];
         [self publishStateLocked];
     }];
+}
+
+- (BOOL)setMultiviewLocked:(NSUInteger)index window:(NSUInteger)window source:(int64_t)sourceID
+{
+    BOOL ok = YES;
+    if (_demo && index < _demoMultiviews.size() && window < _demoMultiviews[index].sources.size())
+        _demoMultiviews[index].sources[window] = sourceID;
+    else if (index < _multiviewAPIs.size()) {
+        BOOL supportsQuadrantLayout = index < _lastKnownMultiviews.count
+            ? _lastKnownMultiviews[index].supportsQuadrantLayout : NO;
+        if (!CanRouteMultiviewWindow(supportsQuadrantLayout, window)) {
+            [self reportCommandFailureLocked:[NSString stringWithFormat:
+                @"Multiview %lu window %lu shows Program/Preview and cannot be routed.",
+                (unsigned long)index + 1, (unsigned long)window]
+                                   operation:@"multiview window"];
+            return NO;
+        }
+        HRESULT result = _multiviewAPIs[index]->SetWindowInput((uint32_t)window, sourceID);
+        ok = [self checkResultLocked:result operation:@"the multiview window source"];
+        if (result == S_OK) {
+            if (_pendingMultiviews.size() <= index)
+                _pendingMultiviews.resize(index + 1);
+            EnsurePendingMultiviewWindowCount(_pendingMultiviews[index], window + 1);
+            MarkPendingValue(_pendingMultiviews[index].sources[window], sourceID);
+        }
+    }
+    return ok;
 }
 
 - (void)setMultiview:(NSUInteger)index window:(NSUInteger)window vuMeterEnabled:(BOOL)enabled
@@ -3579,59 +3865,79 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
 - (void)setMultiview:(NSUInteger)index allLabelsVisible:(BOOL)visible
 {
     [self enqueueCommand:^{
-        if (self->_demo && index < self->_demoMultiviews.size()) {
-            for (NSUInteger window = 0; window < self->_demoMultiviews[index].labels.size(); ++window)
-                self->_demoMultiviews[index].labels[window] = visible;
-        } else if (index < self->_multiviewAPIs.size()) {
-            IBMDSwitcherMultiView *api = self->_multiviewAPIs[index];
-            uint32_t windowCount = index < self->_lastKnownMultiviews.count
-                ? (uint32_t)self->_lastKnownMultiviews[index].totalWindowCount : 0;
-            if (FAILED(api->GetWindowCount(&windowCount)))
-                windowCount = index < self->_lastKnownMultiviews.count
-                    ? (uint32_t)self->_lastKnownMultiviews[index].totalWindowCount : 0;
-            BOOL supportsQuadrantLayout = index < self->_lastKnownMultiviews.count
-                ? self->_lastKnownMultiviews[index].supportsQuadrantLayout : NO;
-            windowCount =
-                NormalizedMultiviewWindowCount(supportsQuadrantLayout, windowCount);
-            if (self->_pendingMultiviews.size() <= index)
-                self->_pendingMultiviews.resize(index + 1);
-            EnsurePendingMultiviewWindowCount(self->_pendingMultiviews[index], windowCount);
-            for (uint32_t window = 0; window < windowCount; ++window) {
-                if (api->SetLabelVisible(window, visible) == S_OK)
-                    MarkPendingValue(self->_pendingMultiviews[index].labels[window], (bool)visible);
-            }
-        }
+        [self setMultiviewLocked:index allLabelsVisible:visible];
         [self publishStateLocked];
     }];
+}
+
+- (BOOL)setMultiviewLocked:(NSUInteger)index allLabelsVisible:(BOOL)visible
+{
+    BOOL ok = YES;
+    if (_demo && index < _demoMultiviews.size()) {
+        for (NSUInteger window = 0; window < _demoMultiviews[index].labels.size(); ++window)
+            _demoMultiviews[index].labels[window] = visible;
+    } else if (index < _multiviewAPIs.size()) {
+        IBMDSwitcherMultiView *api = _multiviewAPIs[index];
+        uint32_t windowCount = index < _lastKnownMultiviews.count
+            ? (uint32_t)_lastKnownMultiviews[index].totalWindowCount : 0;
+        if (FAILED(api->GetWindowCount(&windowCount)))
+            windowCount = index < _lastKnownMultiviews.count
+                ? (uint32_t)_lastKnownMultiviews[index].totalWindowCount : 0;
+        BOOL supportsQuadrantLayout = index < _lastKnownMultiviews.count
+            ? _lastKnownMultiviews[index].supportsQuadrantLayout : NO;
+        windowCount =
+            NormalizedMultiviewWindowCount(supportsQuadrantLayout, windowCount);
+        if (_pendingMultiviews.size() <= index)
+            _pendingMultiviews.resize(index + 1);
+        EnsurePendingMultiviewWindowCount(_pendingMultiviews[index], windowCount);
+        for (uint32_t window = 0; window < windowCount; ++window) {
+            HRESULT result = api->SetLabelVisible(window, visible);
+            if (result == S_OK)
+                MarkPendingValue(_pendingMultiviews[index].labels[window], (bool)visible);
+            else if (FAILED(result))
+                ok = NO;
+        }
+    }
+    return ok;
 }
 
 - (void)setMultiview:(NSUInteger)index allBordersVisible:(BOOL)visible
 {
     [self enqueueCommand:^{
-        if (self->_demo && index < self->_demoMultiviews.size()) {
-            for (NSUInteger window = 0; window < self->_demoMultiviews[index].borders.size(); ++window)
-                self->_demoMultiviews[index].borders[window] = visible;
-        } else if (index < self->_multiviewAPIs.size()) {
-            IBMDSwitcherMultiView *api = self->_multiviewAPIs[index];
-            uint32_t windowCount = index < self->_lastKnownMultiviews.count
-                ? (uint32_t)self->_lastKnownMultiviews[index].totalWindowCount : 0;
-            if (FAILED(api->GetWindowCount(&windowCount)))
-                windowCount = index < self->_lastKnownMultiviews.count
-                    ? (uint32_t)self->_lastKnownMultiviews[index].totalWindowCount : 0;
-            BOOL supportsQuadrantLayout = index < self->_lastKnownMultiviews.count
-                ? self->_lastKnownMultiviews[index].supportsQuadrantLayout : NO;
-            windowCount =
-                NormalizedMultiviewWindowCount(supportsQuadrantLayout, windowCount);
-            if (self->_pendingMultiviews.size() <= index)
-                self->_pendingMultiviews.resize(index + 1);
-            EnsurePendingMultiviewWindowCount(self->_pendingMultiviews[index], windowCount);
-            for (uint32_t window = 0; window < windowCount; ++window) {
-                if (api->SetBorderVisible(window, visible) == S_OK)
-                    MarkPendingValue(self->_pendingMultiviews[index].borders[window], (bool)visible);
-            }
-        }
+        [self setMultiviewLocked:index allBordersVisible:visible];
         [self publishStateLocked];
     }];
+}
+
+- (BOOL)setMultiviewLocked:(NSUInteger)index allBordersVisible:(BOOL)visible
+{
+    BOOL ok = YES;
+    if (_demo && index < _demoMultiviews.size()) {
+        for (NSUInteger window = 0; window < _demoMultiviews[index].borders.size(); ++window)
+            _demoMultiviews[index].borders[window] = visible;
+    } else if (index < _multiviewAPIs.size()) {
+        IBMDSwitcherMultiView *api = _multiviewAPIs[index];
+        uint32_t windowCount = index < _lastKnownMultiviews.count
+            ? (uint32_t)_lastKnownMultiviews[index].totalWindowCount : 0;
+        if (FAILED(api->GetWindowCount(&windowCount)))
+            windowCount = index < _lastKnownMultiviews.count
+                ? (uint32_t)_lastKnownMultiviews[index].totalWindowCount : 0;
+        BOOL supportsQuadrantLayout = index < _lastKnownMultiviews.count
+            ? _lastKnownMultiviews[index].supportsQuadrantLayout : NO;
+        windowCount =
+            NormalizedMultiviewWindowCount(supportsQuadrantLayout, windowCount);
+        if (_pendingMultiviews.size() <= index)
+            _pendingMultiviews.resize(index + 1);
+        EnsurePendingMultiviewWindowCount(_pendingMultiviews[index], windowCount);
+        for (uint32_t window = 0; window < windowCount; ++window) {
+            HRESULT result = api->SetBorderVisible(window, visible);
+            if (result == S_OK)
+                MarkPendingValue(_pendingMultiviews[index].borders[window], (bool)visible);
+            else if (FAILED(result))
+                ok = NO;
+        }
+    }
+    return ok;
 }
 
 - (void)setAudioInput:(int64_t)inputID source:(int64_t)sourceID faderGain:(double)gain
@@ -3980,6 +4286,346 @@ NSString *ATEMLabelValidationError(NSString *longName, NSString *shortName)
         }
         [self publishFeatureStatesLocked];
     }];
+}
+
+// MARK: - Applying a project setup
+
+- (void)applySetup:(ATEMSetup *)setup completion:(void (^)(ATEMSetupReport *report))completion
+{
+    ATEMSetupRun *run = [[ATEMSetupRun alloc] init];
+    run.setup = setup;
+    run.completion = completion;
+    run.items = [NSMutableArray array];
+    dispatch_async(_controlQueue, ^{
+        run.epoch = self->_sessionEpoch.load();
+        if (self->_shutdown || (!self->_switcher && !self->_demo) || self->_connectingFlag.load()) {
+            SetupItem(run, @"setup", setup.name).detail = @"No switcher is connected, so nothing was applied.";
+            [self finishSetupRunLocked:run];
+            return;
+        }
+        if (setup.address.length && !self->_demo &&
+            ![setup.address.lowercaseString isEqualToString:self->_targetAddressLocked.lowercaseString]) {
+            ATEMSetupItemResult *note = SetupItem(run, @"address", setup.address);
+            note.status = ATEMSetupItemStatusUnchanged;
+            note.detail = [NSString stringWithFormat:@"Written for %@ but applied to %@.", setup.address, self->_targetAddressLocked];
+        }
+        [self runSetupVideoModeLocked:run];
+    }];
+}
+
+- (BOOL)setupRunInterruptedLocked:(ATEMSetupRun *)run
+{
+    return _shutdown || run.epoch != _sessionEpoch.load() || (!_switcher && !_demo);
+}
+
+- (uint32_t)currentVideoModeLocked
+{
+    if (_demo)
+        return _demoVideoMode;
+    BMDSwitcherVideoMode mode = (BMDSwitcherVideoMode)0;
+    if (_switcher)
+        _switcher->GetVideoMode(&mode);
+    return (uint32_t)mode;
+}
+
+/// Stage 1. The standard decides which sources every bus, aux and multiview may take,
+/// so it goes first, and nothing else is written until the switcher reports it.
+- (void)runSetupVideoModeLocked:(ATEMSetupRun *)run
+{
+    NSString *requested = run.setup.videoMode;
+    if (requested.length == 0) {
+        [self runSetupWritesLocked:run];
+        return;
+    }
+    ATEMSetupItemResult *item = SetupItem(run, @"video standard", requested);
+    NSString *wanted = [[requested stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+    NSArray<ATEMVideoModeOption *> *options = _demo ? ATEMAllKnownVideoModes() : _supportedVideoModes;
+    ATEMVideoModeOption *match = nil;
+    for (ATEMVideoModeOption *option in options) {
+        NSString *name = [[option.displayName stringByReplacingOccurrencesOfString:@" " withString:@""] lowercaseString];
+        if ([name isEqualToString:wanted] || [[NSString stringWithFormat:@"%u", option.rawMode] isEqualToString:wanted])
+            match = option;
+    }
+    if (!match) {
+        item.status = ATEMSetupItemStatusRejected;
+        item.detail = @"This switcher does not support that standard. Nothing else was applied, since routing depends on it.";
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    item.target = match.displayName;
+    if ([self currentVideoModeLocked] == match.rawMode) {
+        item.status = ATEMSetupItemStatusUnchanged;
+        [self runSetupWritesLocked:run];
+        return;
+    }
+    if (_demo) {
+        _demoVideoMode = match.rawMode;
+    } else if (![self checkResultLocked:_switcher->SetVideoMode((BMDSwitcherVideoMode)match.rawMode)
+                              operation:@"the video standard"]) {
+        item.status = ATEMSetupItemStatusRejected;
+        item.detail = @"The switcher refused the standard. Nothing else was applied.";
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    item.detail = @"Outputs re-synced.";
+    [self waitForSetupVideoModeLocked:run item:item mode:match.rawMode deadline:CFAbsoluteTimeGetCurrent() + 15.0];
+}
+
+- (void)waitForSetupVideoModeLocked:(ATEMSetupRun *)run item:(ATEMSetupItemResult *)item mode:(uint32_t)mode deadline:(CFAbsoluteTime)deadline
+{
+    if ([self setupRunInterruptedLocked:run]) {
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    if ([self currentVideoModeLocked] == mode) {
+        item.status = ATEMSetupItemStatusConfirmed;
+        if (!_demo)
+            [self rebuildInputTablesLocked]; // availability changes with the standard
+        [self publishStateLocked];
+        [self runSetupWritesLocked:run];
+        return;
+    }
+    if (CFAbsoluteTimeGetCurrent() > deadline) {
+        item.status = ATEMSetupItemStatusUnconfirmed;
+        item.detail = @"The switcher did not report the new standard within 15 s. Nothing else was applied.";
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), _controlQueue, ^{
+        [self waitForSetupVideoModeLocked:run item:item mode:mode deadline:deadline];
+    });
+}
+
+- (NSString *)endpointNameLocked:(int64_t)endpointID
+{
+    for (ATEMLabelTargetState *target in _labelStates)
+        if (target.inputID == endpointID)
+            return target.longName;
+    return [NSString stringWithFormat:@"ID %lld", endpointID];
+}
+
+/// Stage 2: labels, multiviews, then auxes, each with a read-back check for stage 3.
+- (void)runSetupWritesLocked:(ATEMSetupRun *)run
+{
+    if ([self setupRunInterruptedLocked:run]) {
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    __weak ATEMController *weakSelf = self;
+
+    for (ATEMSetupLabel *label in run.setup.labels) {
+        ATEMLabelTargetState *current = nil;
+        for (ATEMLabelTargetState *target in _labelStates)
+            if (target.inputID == label.endpointID)
+                current = target;
+        NSString *targetName = [NSString stringWithFormat:@"%lld %@", label.endpointID, current ? [NSString stringWithFormat:@"(%@)", current.typeName] : @""];
+        ATEMSetupItemResult *item = SetupItem(run, @"label", targetName);
+        NSString *wantedLong = label.longName ?: @"";
+        NSString *wantedShort = label.shortName ?: @"";
+        item.detail = [NSString stringWithFormat:@"%@%@%@", wantedLong, wantedLong.length && wantedShort.length ? @" / " : @"", wantedShort];
+        if (!current) {
+            item.status = ATEMSetupItemStatusRejected;
+            item.detail = [item.detail stringByAppendingString:@" — no such input or output on this switcher"];
+            continue;
+        }
+        NSString *sendLong = [wantedLong isEqualToString:current.longName] ? @"" : wantedLong;
+        NSString *sendShort = [wantedShort isEqualToString:current.shortName] ? @"" : wantedShort;
+        if (sendLong.length == 0 && sendShort.length == 0) {
+            item.status = ATEMSetupItemStatusUnchanged;
+            continue;
+        }
+        if (![self applyLabelLockedForInput:label.endpointID longName:sendLong shortName:sendShort]) {
+            item.status = ATEMSetupItemStatusRejected;
+            item.detail = [NSString stringWithFormat:@"%@ — %@", item.detail, _statusMessage];
+            continue;
+        }
+        int64_t endpointID = label.endpointID;
+        item.verify = ^BOOL {
+            ATEMController *strongSelf = weakSelf;
+            if (!strongSelf)
+                return NO;
+            for (ATEMLabelTargetState *target in strongSelf->_labelStates)
+                if (target.inputID == endpointID)
+                    return (wantedLong.length == 0 || [target.longName isEqualToString:wantedLong]) &&
+                           (wantedShort.length == 0 || [target.shortName isEqualToString:wantedShort]);
+            return NO;
+        };
+    }
+
+    for (ATEMSetupMultiview *multiview in run.setup.multiviews) {
+        NSUInteger index = multiview.number - 1;
+        NSUInteger count = _demo ? _demoMultiviews.size() : _multiviewAPIs.size();
+        NSString *name = [NSString stringWithFormat:@"MV %lu", (unsigned long)multiview.number];
+        if (index >= count) {
+            ATEMSetupItemResult *item = SetupItem(run, @"multiview", name);
+            item.status = ATEMSetupItemStatusRejected;
+            item.detail = [NSString stringWithFormat:@"This switcher has %lu multiviews.", (unsigned long)count];
+            continue;
+        }
+        if (multiview.layout) {
+            ATEMSetupItemResult *item = SetupItem(run, @"multiview", [name stringByAppendingString:@" layout"]);
+            uint32_t layout = multiview.layout.unsignedIntValue;
+            item.detail = [NSString stringWithFormat:@"layout 0x%X", layout];
+            if ([self multiviewLayoutLocked:index] == layout)
+                item.status = ATEMSetupItemStatusUnchanged;
+            else if (![self setMultiviewLocked:index layout:(ATEMMultiviewLayout)layout])
+                item.status = ATEMSetupItemStatusRejected;
+            else
+                item.verify = ^BOOL { return [weakSelf multiviewLayoutLocked:index] == layout; };
+        }
+        if (multiview.labelsVisible) {
+            ATEMSetupItemResult *item = SetupItem(run, @"multiview", [name stringByAppendingString:@" labels"]);
+            item.detail = multiview.labelsVisible.boolValue ? @"on (sent; overlays are not read back)" : @"off (sent; overlays are not read back)";
+            item.status = [self setMultiviewLocked:index allLabelsVisible:multiview.labelsVisible.boolValue]
+                ? ATEMSetupItemStatusConfirmed : ATEMSetupItemStatusRejected;
+        }
+        if (multiview.bordersVisible) {
+            ATEMSetupItemResult *item = SetupItem(run, @"multiview", [name stringByAppendingString:@" borders"]);
+            item.detail = multiview.bordersVisible.boolValue ? @"on (sent; overlays are not read back)" : @"off (sent; overlays are not read back)";
+            item.status = [self setMultiviewLocked:index allBordersVisible:multiview.bordersVisible.boolValue]
+                ? ATEMSetupItemStatusConfirmed : ATEMSetupItemStatusRejected;
+        }
+        for (ATEMSetupMultiviewWindow *window in multiview.windows) {
+            ATEMSetupItemResult *item = SetupItem(run, @"multiview",
+                [NSString stringWithFormat:@"%@ window %lu", name, (unsigned long)window.window]);
+            item.detail = [self endpointNameLocked:window.sourceID];
+            NSUInteger windowIndex = window.window;
+            int64_t source = window.sourceID;
+            if ([self multiviewLocked:index windowSource:windowIndex] == source)
+                item.status = ATEMSetupItemStatusUnchanged;
+            else if (![self setMultiviewLocked:index window:windowIndex source:source]) {
+                item.status = ATEMSetupItemStatusRejected;
+                item.detail = [NSString stringWithFormat:@"%@ — %@", item.detail, _statusMessage];
+            } else
+                item.verify = ^BOOL { return [weakSelf multiviewLocked:index windowSource:windowIndex] == source; };
+        }
+    }
+
+    for (ATEMSetupAuxRoute *route in run.setup.auxRoutes) {
+        NSUInteger index = NSNotFound;
+        if (_demo) {
+            if (route.auxOutputID >= kDemoAuxLabelBase && (NSUInteger)(route.auxOutputID - kDemoAuxLabelBase) < _demoAuxSources.size())
+                index = (NSUInteger)(route.auxOutputID - kDemoAuxLabelBase);
+        } else {
+            for (NSUInteger candidate = 0; candidate < _auxAPIs.size(); ++candidate)
+                if (_auxAPIs[candidate].inputID == route.auxOutputID)
+                    index = candidate;
+        }
+        ATEMSetupItemResult *item = SetupItem(run, @"aux", [NSString stringWithFormat:@"Aux %lld", route.auxOutputID - 8000]);
+        item.detail = [self endpointNameLocked:route.sourceID];
+        if (index == NSNotFound) {
+            item.status = ATEMSetupItemStatusRejected;
+            item.detail = [item.detail stringByAppendingString:@" — no such aux on this switcher"];
+            continue;
+        }
+        int64_t source = route.sourceID;
+        if ([self auxSourceLocked:index] == source) {
+            item.status = ATEMSetupItemStatusUnchanged;
+        } else if (![self setAuxLockedAtIndex:index source:source]) {
+            item.status = ATEMSetupItemStatusRejected;
+            item.detail = [NSString stringWithFormat:@"%@ — %@", item.detail, _statusMessage];
+        } else {
+            item.verify = ^BOOL { return [weakSelf auxSourceLocked:index] == source; };
+        }
+    }
+
+    [self publishStateLocked];
+    [self publishFeatureStatesLocked];
+    [self verifySetupLocked:run attempt:0];
+}
+
+/// Stage 3: read everything back. Label renames are confirmed by the switcher's input
+/// callbacks; this re-reads the tables directly so the report does not depend on them.
+- (void)verifySetupLocked:(ATEMSetupRun *)run attempt:(NSUInteger)attempt
+{
+    if ([self setupRunInterruptedLocked:run]) {
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    BOOL pending = NO;
+    for (ATEMSetupItemResult *item in run.items)
+        if (item.verify && item.status == ATEMSetupItemStatusSkipped)
+            pending = YES;
+    if (!pending) {
+        [self finishSetupRunLocked:run];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), _controlQueue, ^{
+        if ([self setupRunInterruptedLocked:run]) {
+            [self finishSetupRunLocked:run];
+            return;
+        }
+        if (!self->_demo)
+            [self rebuildInputTablesLocked];
+        BOOL waiting = NO;
+        for (ATEMSetupItemResult *item in run.items) {
+            if (!item.verify || item.status != ATEMSetupItemStatusSkipped)
+                continue;
+            if (item.verify())
+                item.status = ATEMSetupItemStatusConfirmed;
+            else if (attempt >= 5)
+                item.status = ATEMSetupItemStatusUnconfirmed;
+            else
+                waiting = YES;
+        }
+        if (waiting) {
+            [self verifySetupLocked:run attempt:attempt + 1];
+            return;
+        }
+        [self publishStateLocked];
+        [self publishFeatureStatesLocked];
+        [self finishSetupRunLocked:run];
+    });
+}
+
+- (void)finishSetupRunLocked:(ATEMSetupRun *)run
+{
+    BOOL interrupted = [self setupRunInterruptedLocked:run];
+    for (ATEMSetupItemResult *item in run.items) {
+        if (item.status == ATEMSetupItemStatusSkipped && interrupted)
+            item.detail = [item.detail stringByAppendingString:@" — interrupted (the connection changed)"];
+        item.verify = nil;
+    }
+    ATEMSetupReport *report = [[ATEMSetupReport alloc] init];
+    report.setupName = run.setup.name;
+    report.items = [run.items copy];
+    _statusMessage = [NSString stringWithFormat:@"Setup “%@”: %@.", run.setup.name, report.summary];
+    [self publishStateLocked];
+    void (^completion)(ATEMSetupReport *) = run.completion;
+    run.completion = nil;
+    if (completion)
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(report); });
+}
+
+- (uint32_t)multiviewLayoutLocked:(NSUInteger)index
+{
+    if (_demo)
+        return index < _demoMultiviews.size() ? (uint32_t)_demoMultiviews[index].layout : UINT32_MAX;
+    BMDSwitcherMultiViewLayout layout = (BMDSwitcherMultiViewLayout)0;
+    if (index >= _multiviewAPIs.size() || FAILED(_multiviewAPIs[index]->GetLayout(&layout)))
+        return UINT32_MAX;
+    return (uint32_t)layout;
+}
+
+- (int64_t)multiviewLocked:(NSUInteger)index windowSource:(NSUInteger)window
+{
+    if (_demo)
+        return index < _demoMultiviews.size() && window < _demoMultiviews[index].sources.size()
+            ? _demoMultiviews[index].sources[window] : -1;
+    BMDSwitcherInputId source = 0;
+    if (index >= _multiviewAPIs.size() || FAILED(_multiviewAPIs[index]->GetWindowInput((uint32_t)window, &source)))
+        return -1;
+    return (int64_t)source;
+}
+
+- (int64_t)auxSourceLocked:(NSUInteger)index
+{
+    if (_demo)
+        return index < _demoAuxSources.size() ? _demoAuxSources[index] : -1;
+    BMDSwitcherInputId source = 0;
+    if (index >= _auxAPIs.size() || FAILED(_auxAPIs[index].api->GetInputSource(&source)))
+        return -1;
+    return (int64_t)source;
 }
 
 - (void)shutdown
@@ -4464,6 +5110,42 @@ int ATEMRunSelfTest(void)
             ATEMLabelValidationError(@"Caméra", @"CAM") == nil)
             return 19;
         printf("label limits (20/4, ASCII): ok\n");
+
+        // Project setup: parse, refuse bad files, and apply to a demo switcher with read-back.
+        NSArray<NSString *> *problems = nil;
+        NSData *badSetup = [@"{\"schema\":\"atem-setup/1\",\"labels\":[{\"id\":1,\"long\":\"This name is far too long\"}],\"auxes\":[{\"source\":1}]}"
+                            dataUsingEncoding:NSUTF8StringEncoding];
+        if ([ATEMSetup setupWithJSONData:badSetup problems:&problems] || problems.count != 2)
+            return 20;
+        NSString *modeName = ATEMAllKnownVideoModes().lastObject.displayName;
+        NSString *json = [NSString stringWithFormat:
+            @"{\"schema\":\"atem-setup/1\",\"name\":\"Self-test\",\"videoMode\":\"%@\","
+             "\"labels\":[{\"id\":1,\"long\":\"AA1 Cam\",\"short\":\"AA1\"},{\"id\":8002,\"long\":\"Cart 31\"}],"
+             "\"multiviews\":[{\"multiview\":1,\"layout\":\"programBottom\",\"windows\":[{\"window\":3,\"source\":2}]}],"
+             "\"auxes\":[{\"aux\":2,\"source\":3020}]}", modeName];
+        ATEMSetup *setup = [ATEMSetup setupWithJSONData:[json dataUsingEncoding:NSUTF8StringEncoding] problems:&problems];
+        if (!setup)
+            return 21;
+        ATEMController *setupController = [[ATEMController alloc] init];
+        [setupController enterDemoMode];
+        deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+        while (!setupController.latestState.isDemo && deadline.timeIntervalSinceNow > 0)
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        __block ATEMSetupReport *setupReport = nil;
+        [setupController applySetup:setup completion:^(ATEMSetupReport *report) { setupReport = report; }];
+        deadline = [NSDate dateWithTimeIntervalSinceNow:6.0];
+        while (!setupReport && deadline.timeIntervalSinceNow > 0)
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        BOOL setupOK = setupReport.succeeded && setupReport.items.count == 6 &&
+            [LabelTargetForID(setupController.latestState.labelTargets, 1).shortName isEqualToString:@"AA1"] &&
+            setupController.latestState.auxOutputs[1].sourceID == 3020 &&
+            setupController.latestState.multiviews[0].layout == ATEMMultiviewLayoutProgramBottom;
+        if (!setupOK)
+            printf("%s", setupReport.detailText.UTF8String ?: "no report\n");
+        [setupController shutdown];
+        if (!setupOK)
+            return 22;
+        printf("project setup apply and read-back: ok\n");
         printf("input and output label model: ok\n");
         printf("independent dual sessions: ok\n");
         printf("multiview configuration model (all 16 layouts): ok\n");

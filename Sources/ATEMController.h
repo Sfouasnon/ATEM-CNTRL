@@ -268,6 +268,76 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 @property(nonatomic, copy, readonly) NSArray<ATEMVideoModeOption *> *supportedVideoModes;
 @end
 
+/// One ATEM's share of a project: video standard, endpoint labels, multiview layout and
+/// windows, and aux routes. Parsed from an "atem-setup/1" JSON document; Nexus writes one
+/// per ATEM from its project, and ATEM CNTRL can open one directly. See docs/SETUP_FILE.md.
+@interface ATEMSetupLabel : NSObject
+@property(nonatomic, readonly) int64_t endpointID;
+@property(nonatomic, copy, readonly, nullable) NSString *longName;
+@property(nonatomic, copy, readonly, nullable) NSString *shortName;
+@end
+
+@interface ATEMSetupMultiviewWindow : NSObject
+/// SDK window index (0-based physical position, as in the multiview API).
+@property(nonatomic, readonly) NSUInteger window;
+@property(nonatomic, readonly) int64_t sourceID;
+@end
+
+@interface ATEMSetupMultiview : NSObject
+/// 1-based multiview number.
+@property(nonatomic, readonly) NSUInteger number;
+@property(nonatomic, strong, readonly, nullable) NSNumber *layout;          // ATEMMultiviewLayout
+@property(nonatomic, strong, readonly, nullable) NSNumber *labelsVisible;   // BOOL
+@property(nonatomic, strong, readonly, nullable) NSNumber *bordersVisible;  // BOOL
+@property(nonatomic, copy, readonly) NSArray<ATEMSetupMultiviewWindow *> *windows;
+@end
+
+@interface ATEMSetupAuxRoute : NSObject
+/// The aux's SDK output ID (8001 = Aux 1).
+@property(nonatomic, readonly) int64_t auxOutputID;
+@property(nonatomic, readonly) int64_t sourceID;
+@end
+
+@interface ATEMSetup : NSObject
+@property(nonatomic, copy, readonly) NSString *name;
+/// Address the file was written for, if any. A mismatch is reported, not enforced.
+@property(nonatomic, copy, readonly, nullable) NSString *address;
+/// e.g. @"2160p23.98" (matched against the switcher's supported modes) or a raw mode number.
+@property(nonatomic, copy, readonly, nullable) NSString *videoMode;
+@property(nonatomic, copy, readonly) NSArray<ATEMSetupLabel *> *labels;
+@property(nonatomic, copy, readonly) NSArray<ATEMSetupMultiview *> *multiviews;
+@property(nonatomic, copy, readonly) NSArray<ATEMSetupAuxRoute *> *auxRoutes;
+/// Parses and checks an atem-setup/1 document. Every problem (bad label length, unknown
+/// layout name, missing field) is collected; the result is nil if there were any.
++ (nullable instancetype)setupWithJSONData:(NSData *)data problems:(NSArray<NSString *> *_Nullable *_Nullable)problems;
+@end
+
+typedef NS_ENUM(NSInteger, ATEMSetupItemStatus) {
+    ATEMSetupItemStatusUnchanged,    // the switcher already had this value
+    ATEMSetupItemStatusConfirmed,    // written and read back from the switcher
+    ATEMSetupItemStatusUnconfirmed,  // written, but the switcher did not report the new value in time
+    ATEMSetupItemStatusRejected,     // refused by the switcher or not possible on this model
+    ATEMSetupItemStatusSkipped,      // not attempted (e.g. the run was interrupted)
+};
+
+@interface ATEMSetupItemResult : NSObject
+@property(nonatomic, copy, readonly) NSString *kind;    // @"video standard", @"label", @"multiview", @"aux"
+@property(nonatomic, copy, readonly) NSString *target;  // e.g. @"Input 3", @"Aux 24", @"MV 1 window 5"
+@property(nonatomic, readonly) ATEMSetupItemStatus status;
+@property(nonatomic, copy, readonly) NSString *detail;
+@end
+
+@interface ATEMSetupReport : NSObject
+@property(nonatomic, copy, readonly) NSString *setupName;
+@property(nonatomic, copy, readonly) NSArray<ATEMSetupItemResult *> *items;
+/// YES when nothing was rejected, unconfirmed or skipped.
+@property(nonatomic, readonly) BOOL succeeded;
+/// One line, e.g. "42 confirmed, 10 unchanged, 1 rejected".
+@property(nonatomic, copy, readonly) NSString *summary;
+/// Plain-text table of every item, for a log or a details view.
+@property(nonatomic, copy, readonly) NSString *detailText;
+@end
+
 @interface ATEMController : NSObject
 
 @property(nonatomic, copy, nullable) void (^stateHandler)(ATEMState *state);
@@ -339,6 +409,12 @@ typedef NS_ENUM(NSUInteger, ATEMHyperDeckPlayerState) {
 - (void)setHyperDeck:(int64_t)deckID singleClipPlayback:(BOOL)enabled;
 - (void)setHyperDeck:(int64_t)deckID autoRollOnTake:(BOOL)enabled;
 - (void)setHyperDeck:(int64_t)deckID autoRollFrameDelay:(NSUInteger)frames;
+
+/// Applies a project setup in a safe order: video standard first (waiting until the
+/// switcher reports it, then re-reading every source table), then labels, multiviews and
+/// aux routes, then reads everything back. Disruptive if the standard changes: not for
+/// use on air. The completion runs on the main thread.
+- (void)applySetup:(ATEMSetup *)setup completion:(void (^)(ATEMSetupReport *report))completion;
 
 - (void)shutdown;
 
