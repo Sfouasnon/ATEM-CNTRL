@@ -507,7 +507,8 @@ static NSString *HDPlayerText(ATEMHyperDeckPlayerState state)
     self.switcherStatusDot.layer.backgroundColor = (switcherState.isDemo ? HDViolet() :
                                                     (switcherState.isConnected ? HDGreen() :
                                                      (switcherState.isConnecting ? HDAmber() : HDMuted()))).CGColor;
-    self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — HyperDeck — Session %@", session];
+    if (!ATEM_CNTRL_EMBEDDED)
+        self.window.title = [NSString stringWithFormat:@"ATEM CNTRL — HyperDeck — Session %@", session];
 
     NSString *signature = [self structureSignatureForDecks:decks inputs:inputs];
     if (![signature isEqualToString:self.structureSignature]) {
