@@ -49,7 +49,7 @@ Every field except `schema` is optional, but a file must contain something to ap
 | --- | --- |
 | `schema` | Must be `"atem-setup/1"`. |
 | `name` | Shown in the confirmation and the report. |
-| `address` | The switcher this file was written for. If it differs from the connected switcher, the file is still applied, and the report says so. |
+| `address` | Optional non-empty connection address. If it differs from the connected address (ignoring case), nothing is applied. Omit it for a reusable setup. For an addressed setup in Demo mode, use `demo`. |
 | `videoMode` | A standard as the Video Standard menu shows it, without spaces or case mattering (`"2160p23.98"`, `"1080p59.94"`), or the SDK's raw mode number. |
 | `labels` | Names for inputs and outputs. `id` is the SDK ID: cameras 1–40, Black 0, colour generators 2001/2002, media players 3010/3020, aux outputs 8001+, multiviews 9001+. `long` is up to 20 characters and `short` up to 4, printable ASCII only. Leave one out to keep the switcher's current value. |
 | `multiviews` | `multiview` is 1-based. `layout` is `programTop`, `programBottom`, `programLeft`, `programRight` or a raw 0–15 quadrant mask. `labels` and `borders` are true or false for all windows. `windows` routes window 0–15 to a source ID. |
@@ -58,7 +58,7 @@ Every field except `schema` is optional, but a file must contain something to ap
 ## What happens when you apply
 
 1. The file is parsed. Problems (bad names, missing fields, duplicates) are listed and nothing is sent.
-2. A confirmation lists what will change. It defaults to **Cancel**, because a new video standard drops the outputs for a few seconds.
+2. A confirmation lists the switcher, its address and what will change. It defaults to **Cancel**, because a new video standard drops the outputs for a few seconds. If the selected controller or connected address changes after review, review the file again. The engine checks addressed files before sending commands, including when Nexus applies a setup without a confirmation sheet.
 3. The video standard goes first. If the switcher does not support it, nothing else is applied, since the sources each bus can take depend on it. The engine waits up to 15 s for the switcher to report the new standard.
 4. Labels, multiviews and aux routes are written.
 5. Every item is read back from the switcher every 0.5 s, up to 6 times. The report marks each one:
